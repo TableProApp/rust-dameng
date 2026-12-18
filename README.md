@@ -1,219 +1,38 @@
 # dameng
 
-[![Crates.io](https://img.shields.io/crates/v/dameng.svg)](https://crates.io/crates/dameng)
-[![Docs.rs](https://docs.rs/dameng/badge.svg)](https://docs.rs/dameng)
-[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
+A blocking Rust client for the DM8 (Dameng) wire protocol, as TablePro links it. This is the
+`tablepro` branch of a fork of [rarnu/rust-dameng](https://github.com/rarnu/rust-dameng); the wire
+layouts follow DM's own JDBC driver and are pinned by the tests in each crate.
 
-A pure-Rust driver for [Dameng Database](https://www.dameng.com/) (DM8).
-
-> [中文文档 (Chinese)](README_CN.md)
-
-## Features
-
-- **Pure-Rust protocol** — full DM8 binary wire protocol (STARTUP, LOGIN, EXEC, OPE, FETCH, COMMIT, ROLLBACK)
-- **SQLx-style parameter binding** — `&[&id, &name]` with automatic type conversion
-- **Transaction support** — `Transaction` API with automatic rollback on `Drop`
-- **Rich type system** — INT, BIGINT, VARCHAR, FLOAT, DOUBLE, DECIMAL, DATE, TIME, TIMESTAMP, BLOB, CLOB, and more
-- **Safe** — parameterized queries prevent SQL injection
-- **TLS support** — optional SSL/TLS encrypted connections
-
-## Installation
-
-```toml
-[dependencies]
-dameng = "0.1.0"
-```
-
-## Quick Start
-
-### Connect
+- `dameng-types`: charsets, temporal and number encodings, intervals.
+- `dameng-protocol`: frames, STARTUP and LOGIN (DH key exchange and DES-CFB login encryption),
+  EXEC_DIRECT, PREPARE and PUT_DATA2 for LOB binds, FETCH, GET_LOB_DATA, reply parsing.
+- `dameng`: `Client`, one session over one statement handle.
 
 ```rust
-use dameng::Client;
+use dameng::{Client, ConnectOptions, MessageLanguage, Param, TlsMode};
+use std::time::Duration;
 
-let mut client = Client::new("127.0.0.1", 5236);
-client.connect("SYSDBA", "SYSDBA")?;
+let mut client = Client::connect(ConnectOptions {
+    host: "127.0.0.1".into(),
+    port: 5236,
+    user: "SYSDBA".into(),
+    password: "...".into(),
+    connect_timeout: Duration::from_secs(10),
+    language: MessageLanguage::English,
+    session_time_zone_minutes: 0,
+    tls_mode: TlsMode::Preferred,
+    tls: None,
+    app_name: "example".into(),
+})?;
+let outcome = client.execute("SELECT ? FROM DUAL", &[Param::Text("x".into())], 0, 0)?;
+client.close();
 ```
 
-### Query
+- TLS is the caller's: pass a `TlsConnector`. The server's STARTUP reply decides whether TLS is
+  used; `TlsMode` decides which answers are accepted.
+- `Client::canceller()` stops the statement in flight from another thread. The client runs
+  `SP_CANCEL_SESSION_OPERATION` from a second session, which needs the DBA role; without it the
+  connection is closed instead.
 
-```rust
-let rs = client.query("SELECT ID, NAME, ADDRESS FROM PERSON")?;
-for row in rs.iter() {
-    let id: i32 = row.get(0)?;
-    let name: &str = row.get(1)?;
-    let address: Option<&str> = row.get(2)?;
-    println!("ID={}, NAME={}, ADDRESS={:?}", id, name, address);
-}
-```
-
-### Parameterized Queries (SQLx style)
-
-```rust
-let id: i32 = 1;
-let name: &str = "Alice";
-let rs = client.query_with_params(
-    "SELECT * FROM PERSON WHERE ID = ? AND NAME = ?",
-    &[&id, &name],
-)?;
-```
-
-### DML (INSERT / UPDATE / DELETE)
-
-```rust
-let affected = client.execute_with_params(
-    "INSERT INTO PERSON (ID, NAME, AGE) VALUES (?, ?, ?)",
-    &[&1, &"Alice", &25],
-)?;
-println!("Inserted {} rows", affected);
-```
-
-### Transactions
-
-```rust
-let mut tx = client.transaction()?;
-
-tx.execute_with_params("INSERT INTO PERSON VALUES (?, ?)", &[&1, &"Alice"])?;
-tx.execute_with_params("INSERT INTO PERSON VALUES (?, ?)", &[&2, &"Bob"])?;
-
-tx.commit()?;
-```
-
-All operations within a transaction execute as an atomic unit. If a `Transaction` is dropped without an explicit `commit()` or `rollback()`, a `ROLLBACK` is sent automatically.
-
-### Full CRUD Example
-
-```rust
-use dameng::Client;
-
-fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let mut client = Client::new("127.0.0.1", 5236);
-    client.connect("SYSDBA", "SYSDBA")?;
-
-    // CREATE
-    client.execute("CREATE TABLE IF NOT EXISTS users (
-        id INT PRIMARY KEY,
-        name VARCHAR(100),
-        age INT
-    )")?;
-
-    // INSERT — batch insert in a transaction
-    let mut tx = client.transaction()?;
-    let users = [(1, "Alice", 25i32), (2, "Bob", 30), (3, "Carol", 28)];
-    for (id, name, age) in &users {
-        tx.execute_with_params(
-            "INSERT INTO users VALUES (?, ?, ?)",
-            &[&id, &name, &age],
-        )?;
-    }
-    tx.commit()?;
-
-    // SELECT
-    let rs = client.query_with_params(
-        "SELECT name, age FROM users WHERE age > ? ORDER BY age",
-        &[&26i32],
-    )?;
-    for row in rs.iter() {
-        let name = row.get_str(0).unwrap_or("<NULL>");
-        let age: i32 = row.get(1).unwrap_or_default();
-        println!("{name}: {age}");
-    }
-
-    // UPDATE
-    client.execute_with_params(
-        "UPDATE users SET age = ? WHERE id = ?",
-        &[&31i32, &1i32],
-    )?;
-
-    // DELETE
-    client.execute_with_params("DELETE FROM users WHERE id = ?", &[&3i32])?;
-
-    client.close()?;
-    Ok(())
-}
-```
-
-## API Reference
-
-### Client
-
-| Method | Returns | Description |
-|--------|---------|-------------|
-| `Client::new(host, port)` | `Client` | Create a new client |
-| `connect(username, password)` | `Result<()>` | Connect to the database |
-| `close()` | `Result<()>` | Close the connection |
-| `transaction()` | `Result<Transaction>` | Begin a new transaction |
-| `execute(sql)` | `Result<u64>` | Execute DML, returns affected rows |
-| `execute_with_params(sql, params)` | `Result<u64>` | Execute DML with parameters |
-| `query(sql)` | `Result<ResultSet>` | Execute a SELECT query |
-| `query_with_params(sql, params)` | `Result<ResultSet>` | Execute a SELECT query with parameters |
-| `begin()` | `Result<()>` | Disable auto-commit (low-level) |
-
-### Transaction
-
-| Method | Returns | Description |
-|--------|---------|-------------|
-| `commit(self)` | `Result<()>` | Commit and consume the transaction, releasing the Client |
-| `rollback(self)` | `Result<()>` | Rollback and consume the transaction, releasing the Client |
-| `execute(sql)` | `Result<u64>` | DML within the transaction |
-| `execute_with_params(sql, params)` | `Result<u64>` | DML with parameters within the transaction |
-| `query(sql)` | `Result<ResultSet>` | SELECT within the transaction |
-| `query_with_params(sql, params)` | `Result<ResultSet>` | SELECT with parameters within the transaction |
-
-### ResultSet
-
-| Method / Field | Description |
-|----------------|-------------|
-| `iter()` | Returns an iterator over the rows |
-| `columns` | Column metadata: `Vec<Column>` |
-| `rows` | Row data: `Vec<Row>` |
-| `total_row_count` | Total row count reported by the server |
-
-### QueryRow
-
-| Method | Description |
-|--------|-------------|
-| `get::<T>(idx)` | Get a column value by type (recommended) |
-| `get_i32(idx)` / `get_i64(idx)` | Get an integer value |
-| `get_str(idx)` | Get a string value |
-| `get_f64(idx)` | Get a float value |
-| `get_opt_str(idx)` | Get an optional string (NULL-safe) |
-
-## Type Mapping
-
-| Rust Type | DM Type | `ToDmValue` |
-|-----------|---------|-------------|
-| `i8` | TINYINT | `DmValue::TinyInt` |
-| `i16` | SMALLINT | `DmValue::SmallInt` |
-| `i32` | INT | `DmValue::Int` |
-| `i64` | BIGINT | `DmValue::BigInt` |
-| `f32` | FLOAT | `DmValue::Float` |
-| `f64` | DOUBLE | `DmValue::Double` |
-| `bool` | BIT | `DmValue::Boolean` |
-| `&str` / `String` | VARCHAR | `DmValue::Text` |
-| `Vec<u8>` | VARBINARY | `DmValue::Bytea` |
-| `rust_decimal::Decimal` | DECIMAL | — |
-| `chrono::NaiveDate` | DATE | — |
-| `chrono::NaiveDateTime` | TIMESTAMP | — |
-
-## Connection Configuration
-
-```rust
-use dameng::{Client, ConnectOptions, IsolationLevel};
-
-// Via DSN
-let opts = ConnectOptions::from_dsn(
-    "dm://SYSDBA:SYSDBA@127.0.0.1:5236/?auto_commit=false&isolation_level=serializable"
-)?;
-let mut client = Client::connect_with(&opts)?;
-
-// Or manually
-let mut client = Client::new("127.0.0.1", 5236);
-client.auto_commit = false;
-client.isolation_level = IsolationLevel::Serializable;
-client.connect("SYSDBA", "SYSDBA")?;
-```
-
-## License
-
-MIT
+Tests: `cargo +1.91.1 test -p dameng -p dameng-protocol -p dameng-types`.

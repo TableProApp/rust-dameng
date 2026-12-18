@@ -1,30 +1,17 @@
-//! Dameng database sync driver.
-//!
-//! Provides synchronous connection and query execution against
-//! Dameng database servers.
+//! A blocking DM8 client: one session, one statement handle, binds on the wire, cancel from a
+//! second session, and a caller-supplied TLS layer.
 
-pub mod client;
-pub mod config;
-pub mod error;
-pub mod interrupt;
-pub mod row;
-pub mod transaction;
+mod cell;
+mod client;
+mod error;
+mod io;
+mod options;
+mod param;
+mod transport;
 
-pub use client::Client;
-pub use config::ConnectOptions;
-pub use dameng_protocol::Row;
-pub use error::{Error, Result};
-pub use interrupt::Interrupt;
-
-// Re-export protocol types needed for parameter binding
-pub use dameng_protocol::message::isolation::{IsolationLevel, SetIsolationMessage};
-pub use dameng_protocol::message::{BindParam, ParameterDirection};
-
-// Re-export ToDmValue trait for SQLx-style dynamic binding
-pub use dameng_types::ToDmValue;
-
-// Re-export row types
-pub use row::{DmDecode, QueryRow, QueryRowRef, ResultSet, ResultSetIter};
-
-// Re-export Transaction
-pub use transaction::Transaction;
+pub use cell::{Cell, Column};
+pub use client::{BatchSink, Canceller, Client, Outcome};
+pub use error::{Error, TlsRefusal};
+pub use options::{ConnectOptions, MessageLanguage, TlsMode};
+pub use param::Param;
+pub use transport::{TlsConnector, TlsFailure, Transport};

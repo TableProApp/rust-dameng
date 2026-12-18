@@ -1,207 +1,158 @@
-//! 64-byte frame header for Dameng protocol messages.
-//!
-//! Layout (all multi-byte values are LITTLE ENDIAN):
-//! ```text
-//! Offset  Size  Field
-//! 0       4     Handle (i32 LE)
-//! 4       1     MsgType (u8)
-//! 5       1     Reserved (0)
-//! 6       4     BodyLen (i32 LE) - length of payload after header
-//! 10      4     ResponseCode (i32 LE) - filled by server
-//! 14      4     AffectedRows (i32 LE) - rows affected (for DML responses)
-//! 18      1     CompressFlag (u8)
-//! 19      1     Checksum (u8) - XOR of bytes 0-18
-//! 20      44    Reserved for the message type (zeros on client messages)
-//! 64      var   Payload body
-//! ```
-//!
-//! The server reuses the reserved area, and each response type spells it differently.
-//! The fields below overlap on purpose, so read the one that belongs to the message:
-//! ```text
-//! Offset  Size  Response      Field
-//! 20      8     FETCH         fetch_total (i64 LE)
-//! 22      2     EXEC/OPE ACK  column_count (u16 LE)
-//! 24      8     EXEC/OPE ACK  update_count (i64 LE)
-//! 28      4     FETCH         batch_row_count (i32 LE)
-//! 28      4     STARTUP       server_encoding (i32 LE)
-//! ```
-
-use bytes::{Buf, BufMut, BytesMut};
+//! The 64-byte frame header: handle i32 @0, command u16 @4, body length i32 @6, return code i32
+//! @10, then an XOR checksum of bytes 0..19 at @19. Bytes 20..63 carry each command's fields.
 
 use crate::error::{Error, Result};
 
-/// The size of the frame header in bytes.
-pub const FRAME_HEADER_SIZE: usize = 64;
+pub const HEADER_LEN: usize = 64;
+const CHECKSUM_AT: usize = 19;
 
-/// What the server writes in a row total it cannot state yet, because rows are still
-/// queued behind the cursor. A total that is not this value is the final one.
-pub const ROW_TOTAL_UNKNOWN: i64 = i64::MAX;
-
-/// DM protocol frame header (64 bytes).
-#[derive(Debug, Clone, PartialEq)]
-pub struct Frame {
-    /// Statement/connection handle.
-    pub handle: u32,
-    /// Message type identifier.
-    pub msg_type: u8,
-    /// Length of the payload following this header.
-    pub body_len: i32,
-    /// Response code from server (0 for client messages).
-    pub response_code: i32,
-    /// Number of rows affected (for DML responses like INSERT/UPDATE/DELETE).
-    /// Set by the server in ACK/EXEC_RESPONSE frames; 0 for non-DML.
-    pub affected_rows: i32,
-    /// Compression flag (0=none, 1=snappy, 2=zlib).
-    pub compress_flag: u8,
-    /// Update count at header offset 24 (int64 LE): the affected count of a DML
-    /// statement, and the row total of a result set. It is
-    /// [`ROW_TOTAL_UNKNOWN`] while the server still holds rows for the cursor.
-    pub update_count: u64,
-    /// Number of columns in a statement response, header offset 22 (uint16 LE).
-    pub column_count: u16,
-    /// Row total a FETCH reply reports, header offset 20 (int64 LE).
-    /// [`ROW_TOTAL_UNKNOWN`] until the batch that drains the cursor.
-    pub fetch_total: i64,
-    /// Number of rows a FETCH reply carries in its payload, header offset 28 (int32 LE).
-    pub batch_row_count: i32,
-    /// Server encoding from header offset 28 (int32 LE).
-    /// Used in STARTUP_RESPONSE. 0=GB18030, 1=UTF-8, 2=EUC-KR.
-    pub server_encoding: u8,
+/// A request: header fields set by offset, then the body.
+#[derive(Debug, Clone)]
+pub struct Request {
+    header: [u8; HEADER_LEN],
+    body: Vec<u8>,
 }
 
-impl Frame {
-    /// Create a new frame header for client messages.
-    pub fn new(msg_type: u8, handle: u32, body_len: i32) -> Self {
-        Self {
-            handle,
-            msg_type,
-            body_len,
-            response_code: 0,
-            affected_rows: 0,
-            compress_flag: 0,
-            update_count: 0,
-            column_count: 0,
-            fetch_total: 0,
-            batch_row_count: 0,
-            server_encoding: 0,
+impl Request {
+    pub fn new(command: u16, handle: i32) -> Self {
+        let mut header = [0u8; HEADER_LEN];
+        header[0..4].copy_from_slice(&handle.to_le_bytes());
+        header[4..6].copy_from_slice(&command.to_le_bytes());
+        Request {
+            header,
+            body: Vec::new(),
         }
     }
 
-    /// Parse a frame header from a buffer.
-    ///
-    /// Returns `Err(Error::Incomplete)` if fewer than 64 bytes are available.
-    /// Parse a frame header from a buffer.
-    ///
-    /// Returns `Err(Error::Incomplete)` if fewer than 64 bytes are available.
-    pub fn parse(buf: &mut BytesMut) -> Result<Self> {
-        if buf.len() < FRAME_HEADER_SIZE {
-            return Err(Error::Incomplete);
-        }
-
-        // Compute XOR checksum of bytes 0-18 BEFORE consuming
-        let mut calc_xor: u8 = 0;
-        for i in 0..19 {
-            calc_xor ^= buf[i];
-        }
-
-        let handle = buf.get_u32_le();
-        let msg_type = buf.get_u8();
-        let _reserved = buf.get_u8();
-        let body_len = buf.get_i32_le();
-        let response_code = buf.get_i32_le();
-        let affected_rows = buf.get_i32_le();
-        let compress_flag = buf.get_u8();
-        let checksum = buf.get_u8();
-
-        if calc_xor != checksum {
-            return Err(Error::ChecksumMismatch);
-        }
-
-        // The cursor sits at byte 20 now, so the reserved area starts at chunk()[0]
-        // and every field below is read before the buffer advances past it.
-        let reserved = if buf.remaining() >= 12 {
-            let raw = &buf.chunk()[..12];
-            let mut bytes = [0u8; 12];
-            bytes.copy_from_slice(raw);
-            bytes
-        } else {
-            [0u8; 12]
-        };
-        let fetch_total = i64::from_le_bytes([
-            reserved[0],
-            reserved[1],
-            reserved[2],
-            reserved[3],
-            reserved[4],
-            reserved[5],
-            reserved[6],
-            reserved[7],
-        ]);
-        let column_count = u16::from_le_bytes([reserved[2], reserved[3]]);
-        let update_count = u64::from_le_bytes([
-            reserved[4],
-            reserved[5],
-            reserved[6],
-            reserved[7],
-            reserved[8],
-            reserved[9],
-            reserved[10],
-            reserved[11],
-        ]);
-        let batch_row_count =
-            i32::from_le_bytes([reserved[8], reserved[9], reserved[10], reserved[11]]);
-        let server_encoding = reserved[8];
-
-        // Skip remaining 44 bytes of reserved
-        buf.advance(44);
-
-        Ok(Frame {
-            handle,
-            msg_type,
-            body_len,
-            response_code,
-            affected_rows,
-            compress_flag,
-            update_count,
-            column_count,
-            fetch_total,
-            batch_row_count,
-            server_encoding,
-        })
+    pub fn u8(mut self, at: usize, value: u8) -> Self {
+        self.header[at] = value;
+        self
     }
 
-    /// Encode this frame header into a `BytesMut` buffer.
-    pub fn encode(&self) -> BytesMut {
-        let mut buf = BytesMut::with_capacity(FRAME_HEADER_SIZE);
-
-        buf.put_u32_le(self.handle);
-        buf.put_u8(self.msg_type);
-        buf.put_u8(0); // reserved
-        buf.put_i32_le(self.body_len);
-        buf.put_i32_le(self.response_code);
-        buf.put_i32_le(0); // reserved
-        buf.put_u8(self.compress_flag);
-        buf.put_u8(0); // checksum placeholder
-
-        // Compute and write checksum at offset 19
-        let mut cs: u8 = 0;
-        for i in 0..19 {
-            cs ^= buf[i];
-        }
-        buf[19] = cs;
-
-        // Fill remaining 44 bytes with zeros (20-63)
-        buf.put_bytes(0, 44);
-
-        debug_assert_eq!(buf.len(), FRAME_HEADER_SIZE);
-        buf
+    pub fn u16(mut self, at: usize, value: u16) -> Self {
+        self.header[at..at + 2].copy_from_slice(&value.to_le_bytes());
+        self
     }
 
-    /// Encode frame header + payload into a single BytesMut.
-    pub fn encode_with_payload(&self, payload: &[u8]) -> BytesMut {
-        let mut buf = self.encode();
-        buf.extend_from_slice(payload);
-        buf
+    pub fn i16(mut self, at: usize, value: i16) -> Self {
+        self.header[at..at + 2].copy_from_slice(&value.to_le_bytes());
+        self
+    }
+
+    pub fn i32(mut self, at: usize, value: i32) -> Self {
+        self.header[at..at + 4].copy_from_slice(&value.to_le_bytes());
+        self
+    }
+
+    pub fn i64(mut self, at: usize, value: i64) -> Self {
+        self.header[at..at + 8].copy_from_slice(&value.to_le_bytes());
+        self
+    }
+
+    pub fn body(mut self, body: Vec<u8>) -> Self {
+        self.body = body;
+        self
+    }
+
+    pub fn command(&self) -> u16 {
+        u16::from_le_bytes([self.header[4], self.header[5]])
+    }
+
+    pub fn header_bytes(&self) -> &[u8; HEADER_LEN] {
+        &self.header
+    }
+
+    pub fn body_bytes(&self) -> &[u8] {
+        &self.body
+    }
+
+    /// The frame as sent: body length and checksum filled in.
+    pub fn encode(&self) -> Vec<u8> {
+        let mut header = self.header;
+        let length = i32::try_from(self.body.len()).unwrap_or(i32::MAX);
+        header[6..10].copy_from_slice(&length.to_le_bytes());
+        header[CHECKSUM_AT] = header[..CHECKSUM_AT].iter().fold(0, |sum, b| sum ^ b);
+        let mut out = Vec::with_capacity(HEADER_LEN + self.body.len());
+        out.extend_from_slice(&header);
+        out.extend_from_slice(&self.body);
+        out
+    }
+}
+
+/// A received header. Getters read fields at fixed offsets.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Header(pub [u8; HEADER_LEN]);
+
+impl Header {
+    pub fn handle(&self) -> i32 {
+        self.i32(0)
+    }
+
+    pub fn command(&self) -> u16 {
+        self.u16(4)
+    }
+
+    pub fn body_len(&self) -> Result<usize> {
+        let length = self.i32(6);
+        usize::try_from(length)
+            .map_err(|_| Error::Malformed(format!("negative body length {length}")))
+    }
+
+    /// Negative for an error, positive for a warning, zero for success.
+    pub fn code(&self) -> i32 {
+        self.i32(10)
+    }
+
+    pub fn u8(&self, at: usize) -> u8 {
+        self.0[at]
+    }
+
+    pub fn u16(&self, at: usize) -> u16 {
+        u16::from_le_bytes([self.0[at], self.0[at + 1]])
+    }
+
+    pub fn i16(&self, at: usize) -> i16 {
+        i16::from_le_bytes([self.0[at], self.0[at + 1]])
+    }
+
+    pub fn i32(&self, at: usize) -> i32 {
+        i32::from_le_bytes(self.0[at..at + 4].try_into().unwrap_or([0; 4]))
+    }
+
+    pub fn u32(&self, at: usize) -> u32 {
+        u32::from_le_bytes(self.0[at..at + 4].try_into().unwrap_or([0; 4]))
+    }
+
+    pub fn i64(&self, at: usize) -> i64 {
+        i64::from_le_bytes(self.0[at..at + 8].try_into().unwrap_or([0; 8]))
+    }
+}
+
+/// A received frame.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Reply {
+    pub header: Header,
+    pub body: Vec<u8>,
+}
+
+impl Reply {
+    /// Splits one whole frame off the front of `buffer`, or returns `None` while it is incomplete.
+    pub fn take(buffer: &mut Vec<u8>) -> Result<Option<Reply>> {
+        if buffer.len() < HEADER_LEN {
+            return Ok(None);
+        }
+        let header = Header(buffer[..HEADER_LEN].try_into().unwrap_or([0; HEADER_LEN]));
+        let total = HEADER_LEN + header.body_len()?;
+        if buffer.len() < total {
+            return Ok(None);
+        }
+        let body = buffer[HEADER_LEN..total].to_vec();
+        buffer.drain(..total);
+        Ok(Some(Reply { header, body }))
+    }
+
+    pub fn code(&self) -> i32 {
+        self.header.code()
     }
 }
 
@@ -210,89 +161,39 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_frame_new_and_fields() {
-        let frame = Frame::new(200, 0, 82);
-        assert_eq!(frame.msg_type, 200);
-        assert_eq!(frame.handle, 0);
-        assert_eq!(frame.body_len, 82);
+    fn request_fills_length_and_checksum() {
+        let bytes = Request::new(91, 7)
+            .u8(20, 1)
+            .i64(40, i64::MAX)
+            .body(vec![b'x', 0])
+            .encode();
+        assert_eq!(bytes.len(), 66);
+        assert_eq!(&bytes[0..4], &7i32.to_le_bytes());
+        assert_eq!(&bytes[4..6], &91u16.to_le_bytes());
+        assert_eq!(&bytes[6..10], &2i32.to_le_bytes());
+        assert_eq!(bytes[19], bytes[..19].iter().fold(0, |sum, b| sum ^ b));
+        assert_eq!(bytes[20], 1);
+        assert_eq!(&bytes[40..48], &i64::MAX.to_le_bytes());
+        assert_eq!(&bytes[64..], b"x\0");
     }
 
     #[test]
-    fn test_frame_encode_size() {
-        let frame = Frame::new(1, 0, 59);
-        let encoded = frame.encode();
-        assert_eq!(encoded.len(), FRAME_HEADER_SIZE);
+    fn take_waits_for_a_whole_frame() {
+        let frame = Request::new(0, 3).body(vec![1, 2, 3]).encode();
+        let mut buffer = frame[..65].to_vec();
+        assert_eq!(Reply::take(&mut buffer).unwrap(), None);
+        buffer.extend_from_slice(&frame[65..]);
+        buffer.extend_from_slice(&frame[..10]);
+        let reply = Reply::take(&mut buffer).unwrap().unwrap();
+        assert_eq!(reply.header.handle(), 3);
+        assert_eq!(reply.body, vec![1, 2, 3]);
+        assert_eq!(buffer.len(), 10);
     }
 
     #[test]
-    fn test_frame_roundtrip() {
-        let original = Frame::new(6, 42, 128);
-        let mut encoded = original.encode();
-        let parsed = Frame::parse(&mut encoded).unwrap();
-        assert_eq!(parsed.msg_type, 6);
-        assert_eq!(parsed.handle, 42);
-        assert_eq!(parsed.body_len, 128);
-    }
-
-    #[test]
-    fn test_frame_parse_incomplete() {
-        let mut buf = BytesMut::from(&[0u8; 32][..]);
-        let result = Frame::parse(&mut buf);
-        assert!(matches!(result, Err(Error::Incomplete)));
-    }
-
-    #[test]
-    fn test_frame_encode_fields() {
-        let frame = Frame::new(8, 7, 255);
-        let encoded = frame.encode();
-        let bytes = encoded.freeze();
-
-        assert_eq!(
-            i32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]),
-            7
-        );
-        assert_eq!(bytes[4], 8);
-        assert_eq!(bytes[5], 0);
-        assert_eq!(
-            i32::from_le_bytes([bytes[6], bytes[7], bytes[8], bytes[9]]),
-            255
-        );
-        assert_eq!(bytes[18], 0);
-    }
-
-    #[test]
-    fn test_frame_parse_fields() {
-        let mut encoded = Frame::new(13, 3, 100).encode();
-        let frame = Frame::parse(&mut encoded).unwrap();
-        assert_eq!(frame.msg_type, 13);
-        assert_eq!(frame.handle, 3);
-        assert_eq!(frame.body_len, 100);
-    }
-
-    /// The reserved area carries several overlapping counts. Only the checksum over
-    /// bytes 0-18 is fixed, so a reply can be forged by patching the tail.
-    #[test]
-    fn test_frame_parse_reserved_counts() {
-        let mut encoded = Frame::new(187, 0, 64).encode();
-        encoded[20..28].copy_from_slice(&20_000i64.to_le_bytes());
-        encoded[28..32].copy_from_slice(&662i32.to_le_bytes());
-        let frame = Frame::parse(&mut encoded).unwrap();
-        assert_eq!(frame.fetch_total, 20_000);
-        assert_eq!(frame.batch_row_count, 662);
-
-        let mut encoded = Frame::new(187, 0, 64).encode();
-        encoded[22..24].copy_from_slice(&5u16.to_le_bytes());
-        encoded[24..32].copy_from_slice(&2i64.to_le_bytes());
-        let frame = Frame::parse(&mut encoded).unwrap();
-        assert_eq!(frame.column_count, 5);
-        assert_eq!(frame.update_count, 2);
-    }
-
-    #[test]
-    fn test_frame_parse_unknown_row_total() {
-        let mut encoded = Frame::new(187, 0, 0).encode();
-        encoded[24..32].copy_from_slice(&ROW_TOTAL_UNKNOWN.to_le_bytes());
-        let frame = Frame::parse(&mut encoded).unwrap();
-        assert_eq!(frame.update_count, ROW_TOTAL_UNKNOWN as u64);
+    fn a_negative_body_length_is_malformed() {
+        let mut buffer = vec![0u8; 64];
+        buffer[6..10].copy_from_slice(&(-5i32).to_le_bytes());
+        assert!(Reply::take(&mut buffer).is_err());
     }
 }

@@ -10,7 +10,5 @@ categories = ["database"]
 readme = "../README.md"
 
 [dependencies]
-bytes = "1"
-chrono = "0.4"
-rust_decimal = "1"
+chrono = { version = "0.4", default-features = false, features = ["std"] }
 encoding_rs = "0.8"

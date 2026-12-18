@@ -10,11 +10,7 @@ categories = ["database"]
 readme = "../README.md"
 
 [dependencies]
+chrono = { version = "0.4", default-features = false, features = ["std"] }
 dameng-protocol = { version = "0.1.0", path = "../dameng-protocol" }
 dameng-types = { version = "0.1.0", path = "../dameng-types" }
-rust_decimal = "1"
-chrono = "0.4"
-bytes = "1"
-encoding_rs = "0.8"
-native-tls = "0.2"
-
+getrandom = "0.4"

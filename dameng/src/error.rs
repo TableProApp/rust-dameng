@@ -1,86 +1,90 @@
-//! Error types for the Dameng driver.
-
 use std::fmt;
 
-use dameng_types::encoding::ServerEncoding;
-
-#[derive(Debug)]
-pub enum Error {
-    Protocol(dameng_protocol::Error),
-    Io(std::io::Error),
-    ConnectionFailed(String),
-    AuthFailed(String),
-    ServerError(i32, String),
-    DecodeError(String),
-    QueryFailed(String),
-    NotConnected,
-    ConfigError(String),
-    /// Invalid transaction isolation level was specified.
-    InvalidIsolation(String),
-    /// LOB locator has been freed and can no longer be used.
-    LobFreed(String),
-    /// Date/time format parsing failed.
-    InvalidDateFormat(String),
-    /// Server returned a busy or overloaded state.
-    ServerBusy,
-    /// LOB read operation failed.
-    LobReadFailed(String),
-    /// LOB write operation failed.
-    LobWriteFailed(String),
-    /// Operation timed out.
-    Timeout(String),
-    /// Schema/database name resolution error.
-    SchemaError(String),
-    /// The caller interrupted a blocking read. The connection is left mid-message.
-    Cancelled,
-    /// Statement text holds a character the database's character set cannot store. Nothing
-    /// was sent.
-    Unencodable(char, ServerEncoding),
+/// Why the client refused the server's TLS or encryption setting.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TlsRefusal {
+    None,
+    ServerHasNoTls,
+    ServerRequiresTls,
+    AuthenticationOnly,
+    UnsupportedEncryption,
+    Certificate,
 }
+
+/// A failed call. The flags are independent: a cancelled statement can also have cost the
+/// connection.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Error {
+    pub message: String,
+    /// The server's code, or zero when the failure did not come from the server.
+    pub code: i32,
+    pub cancelled: bool,
+    pub timed_out: bool,
+    /// The connection is closed and serves no further call.
+    pub connection_lost: bool,
+    pub tls_refusal: TlsRefusal,
+}
+
+impl Error {
+    pub(crate) fn client(message: impl Into<String>) -> Self {
+        Error {
+            message: message.into(),
+            code: 0,
+            cancelled: false,
+            timed_out: false,
+            connection_lost: false,
+            tls_refusal: TlsRefusal::None,
+        }
+    }
+
+    pub(crate) fn server(code: i32, message: impl Into<String>) -> Self {
+        Error {
+            code,
+            cancelled: code == CANCELLED,
+            timed_out: code == TIMED_OUT,
+            ..Error::client(message)
+        }
+    }
+
+    pub(crate) fn lost(message: impl Into<String>) -> Self {
+        Error {
+            connection_lost: true,
+            ..Error::client(message)
+        }
+    }
+
+    pub(crate) fn tls(refusal: TlsRefusal, message: impl Into<String>) -> Self {
+        Error {
+            tls_refusal: refusal,
+            ..Error::client(message)
+        }
+    }
+
+    pub(crate) fn cancelled_lost(message: impl Into<String>) -> Self {
+        Error {
+            cancelled: true,
+            ..Error::lost(message)
+        }
+    }
+}
+
+/// The statement was cancelled by SP_CANCEL_SESSION_OPERATION.
+pub(crate) const CANCELLED: i32 = -6515;
+/// The server's own query timeout fired.
+pub(crate) const TIMED_OUT: i32 = -608;
+/// The cancelling session lacks the DBA role.
+pub(crate) const NO_EXECUTE_PRIVILEGE: i32 = -5598;
+/// A FETCH past the end of the cursor; DM's JDBC driver treats it as the end.
+pub(crate) const PAST_LAST_ROW: i32 = -7036;
 
 impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Error::Protocol(e) => write!(f, "protocol error: {e}"),
-            Error::Io(e) => write!(f, "IO error: {e}"),
-            Error::ConnectionFailed(s) => write!(f, "connection failed: {s}"),
-            Error::AuthFailed(s) => write!(f, "auth failed: {s}"),
-            Error::ServerError(code, msg) => write!(f, "server error {code}: {msg}"),
-            Error::DecodeError(s) => write!(f, "decode error: {s}"),
-            Error::QueryFailed(s) => write!(f, "query failed: {s}"),
-            Error::NotConnected => write!(f, "not connected"),
-            Error::ConfigError(s) => write!(f, "config error: {s}"),
-            Error::InvalidIsolation(s) => write!(f, "invalid isolation level: {s}"),
-            Error::LobFreed(s) => write!(f, "LOB freed: {s}"),
-            Error::InvalidDateFormat(s) => write!(f, "invalid date format: {s}"),
-            Error::ServerBusy => write!(f, "server busy"),
-            Error::LobReadFailed(s) => write!(f, "LOB read failed: {s}"),
-            Error::LobWriteFailed(s) => write!(f, "LOB write failed: {s}"),
-            Error::Timeout(s) => write!(f, "timeout: {s}"),
-            Error::SchemaError(s) => write!(f, "schema error: {s}"),
-            Error::Cancelled => write!(f, "cancelled"),
-            Error::Unencodable(character, encoding) => write!(
-                f,
-                "the character '{character}' (U+{:04X}) cannot be stored in this database's {} character set",
-                u32::from(*character),
-                encoding.name()
-            ),
+        if self.code != 0 {
+            write!(f, "[{}] {}", self.code, self.message)
+        } else {
+            f.write_str(&self.message)
         }
     }
 }
 
 impl std::error::Error for Error {}
-
-impl From<dameng_protocol::Error> for Error {
-    fn from(e: dameng_protocol::Error) -> Self {
-        Error::Protocol(e)
-    }
-}
-
-impl From<std::io::Error> for Error {
-    fn from(e: std::io::Error) -> Self {
-        Error::Io(e)
-    }
-}
-
-pub type Result<T> = std::result::Result<T, Error>;

@@ -10,7 +10,6 @@ categories = ["database"]
 readme = "../README.md"
 
 [dependencies]
-bytes = "1"
-dameng-types = { version = "0.1.0", path = "../dameng-types" }
-
-[dev-dependencies]
+cfb-mode = "0.9"
+des = "0.9"
+num-bigint = "0.5"

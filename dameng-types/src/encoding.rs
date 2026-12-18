@@ -1,9 +1,8 @@
 //! Encoding conversion between the server's character set and Rust UTF-8.
 //!
 //! A DM database keeps text in the character set it was initialised with (`CHARSET`), and it
-//! reads statement text in that same set. `SELECT UNICODE()` reports it: 0 GB18030, 1 UTF-8,
-//! 2 EUC-KR. The LOGIN_RESPONSE byte this crate reads reports 0 on all three (DM 8.1), so a
-//! client that needs the right set asks `UNICODE()` after login.
+//! reads statement text in that same set. The STARTUP reply names it at @28: 0 GB18030,
+//! 1 UTF-8, 2 EUC-KR, the numbering `SELECT UNICODE()` also uses.
 
 use encoding_rs::{EncoderResult, Encoding, EUC_KR, GB18030, UTF_8};
 
@@ -15,19 +14,10 @@ pub enum ServerEncoding {
 }
 
 impl ServerEncoding {
-    /// Maps DM's character set number, as `UNICODE()` and the DM Go driver number it:
-    /// 0 GB18030, 1 UTF-8, 2 EUC-KR. Anything else falls back to GB18030, DM's default.
-    pub fn from_protocol_value(value: u8) -> Self {
-        match value {
-            1 => ServerEncoding::Utf8,
-            2 => ServerEncoding::EucKr,
-            _ => ServerEncoding::Gb18030,
-        }
-    }
-
-    /// The `UNICODE()` answer, or `None` for a number DM does not define.
-    pub fn from_unicode_flag(flag: i32) -> Option<Self> {
-        match flag {
+    /// DM's character set number: 0 GB18030, 1 UTF-8, 2 EUC-KR. `None` for a number DM does
+    /// not define.
+    pub fn from_code(code: i32) -> Option<Self> {
+        match code {
             0 => Some(ServerEncoding::Gb18030),
             1 => Some(ServerEncoding::Utf8),
             2 => Some(ServerEncoding::EucKr),
@@ -108,6 +98,29 @@ fn round_trips(
     }
 }
 
+/// Convert a UTF-8 string to the server's encoding in pieces of at most `max_bytes`, each cut on a
+/// whole character: DM counts a CLOB's characters per piece, so a character split across two
+/// pieces is stored as two (measured on UTF-8).
+pub fn encode_to_server_chunks(
+    server_encoding: ServerEncoding,
+    s: &str,
+    max_bytes: usize,
+) -> Result<Vec<Vec<u8>>, char> {
+    // Four bytes is the widest character in all three sets.
+    let chars_per_chunk = (max_bytes / 4).max(1);
+    let mut chunks = Vec::new();
+    let mut rest = s;
+    while !rest.is_empty() {
+        let cut = rest
+            .char_indices()
+            .nth(chars_per_chunk)
+            .map_or(rest.len(), |(index, _)| index);
+        chunks.push(encode_to_server(server_encoding, &rest[..cut])?);
+        rest = &rest[cut..];
+    }
+    Ok(chunks)
+}
+
 /// Convert bytes in the server's encoding to UTF-8. Invalid bytes become U+FFFD.
 ///
 /// A value is field content, not a stream: a leading U+FEFF is data, and bytes that look like a
@@ -125,37 +138,35 @@ mod tests {
     use super::*;
 
     #[test]
-    fn protocol_value_names_all_three_sets() {
-        assert_eq!(
-            ServerEncoding::from_protocol_value(0),
-            ServerEncoding::Gb18030
-        );
-        assert_eq!(ServerEncoding::from_protocol_value(1), ServerEncoding::Utf8);
-        assert_eq!(
-            ServerEncoding::from_protocol_value(2),
-            ServerEncoding::EucKr
-        );
-        assert_eq!(
-            ServerEncoding::from_protocol_value(255),
-            ServerEncoding::Gb18030
-        );
+    fn code_names_all_three_sets_and_refuses_others() {
+        assert_eq!(ServerEncoding::from_code(0), Some(ServerEncoding::Gb18030));
+        assert_eq!(ServerEncoding::from_code(1), Some(ServerEncoding::Utf8));
+        assert_eq!(ServerEncoding::from_code(2), Some(ServerEncoding::EucKr));
+        assert_eq!(ServerEncoding::from_code(3), None);
     }
 
     #[test]
-    fn unicode_flag_refuses_an_unknown_set() {
+    fn chunks_cut_on_whole_characters() {
+        let s = "a中😀".repeat(5000);
+        for encoding in [ServerEncoding::Utf8, ServerEncoding::Gb18030] {
+            let chunks = encode_to_server_chunks(encoding, &s, 32000).unwrap();
+            assert!(chunks.iter().all(|chunk| chunk.len() <= 32000));
+            let joined: String = chunks
+                .iter()
+                .map(|chunk| decode_from_server(encoding, chunk))
+                .collect();
+            assert_eq!(joined, s);
+            for chunk in &chunks {
+                assert!(!decode_from_server(encoding, chunk).contains('\u{FFFD}'));
+            }
+        }
+        assert!(encode_to_server_chunks(ServerEncoding::Utf8, "", 32000)
+            .unwrap()
+            .is_empty());
         assert_eq!(
-            ServerEncoding::from_unicode_flag(0),
-            Some(ServerEncoding::Gb18030)
+            encode_to_server_chunks(ServerEncoding::EucKr, "안녕 😀", 32000),
+            Err('😀')
         );
-        assert_eq!(
-            ServerEncoding::from_unicode_flag(1),
-            Some(ServerEncoding::Utf8)
-        );
-        assert_eq!(
-            ServerEncoding::from_unicode_flag(2),
-            Some(ServerEncoding::EucKr)
-        );
-        assert_eq!(ServerEncoding::from_unicode_flag(3), None);
     }
 
     #[test]
