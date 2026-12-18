@@ -60,6 +60,13 @@ impl Error {
         }
     }
 
+    pub(crate) fn cancelled(message: impl Into<String>) -> Self {
+        Error {
+            cancelled: true,
+            ..Error::client(message)
+        }
+    }
+
     pub(crate) fn cancelled_lost(message: impl Into<String>) -> Self {
         Error {
             cancelled: true,

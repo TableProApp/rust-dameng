@@ -39,12 +39,20 @@ type RowSink<'a> = dyn FnMut(&[Column], Vec<Vec<Cell>>) -> bool + 'a;
 pub type BatchSink<'a> = dyn FnMut(&[Column], &[Vec<Cell>]) -> bool + 'a;
 
 /// Stops the statement in flight. Safe from any thread; it only sets a flag.
+///
+/// The flag stays set until `reset`: a statement or a commit that finds it set before it is sent
+/// is refused, so a cancel arriving while the caller prepares a call is not lost. The caller resets
+/// it when it starts the work a later cancel belongs to.
 #[derive(Clone)]
 pub struct Canceller(Arc<AtomicBool>);
 
 impl Canceller {
     pub fn cancel(&self) {
         self.0.store(true, Ordering::SeqCst);
+    }
+
+    pub fn reset(&self) {
+        self.0.store(false, Ordering::SeqCst);
     }
 }
 
@@ -642,15 +650,31 @@ impl Client {
 
     fn end_transaction(&mut self, request: Request) -> Result<(), Error> {
         self.ensure_open()?;
-        self.cancel.store(false, Ordering::SeqCst);
+        self.refuse_if_cancelled()?;
         let wait = Wait {
             deadline: None,
             on_cancel: OnCancel::Disconnect,
         };
         let reply = self.round_trip(&request, wait)?;
-        self.check(reply)?;
+        // Whether a refused COMMIT or ROLLBACK left the transaction open is not known, so the session is
+        // closed, which rolls it back, rather than kept with autocommit in doubt.
+        if let Err(mut error) = self.check(reply) {
+            self.io.kill();
+            error.connection_lost = true;
+            return Err(error);
+        }
         self.autocommit = true;
         Ok(())
+    }
+
+    fn refuse_if_cancelled(&self) -> Result<(), Error> {
+        if self.cancel_requested() {
+            Err(Error::cancelled(
+                "The operation was cancelled before it was sent.",
+            ))
+        } else {
+            Ok(())
+        }
     }
 
     fn output_lines(&self, print: &[u8]) -> Vec<String> {
@@ -674,7 +698,7 @@ impl Client {
         sink: &mut RowSink<'_>,
     ) -> Result<Outcome, Error> {
         self.ensure_open()?;
-        self.cancel.store(false, Ordering::SeqCst);
+        self.refuse_if_cancelled()?;
         let encoding = self.session.encoding;
         let sql = encode_to_server(encoding, sql).map_err(|c| param::unencodable(c, encoding))?;
         if params.len() > usize::from(u16::MAX) {
