@@ -98,6 +98,9 @@ fn wire_type_to_code(wire: u32) -> i32 {
         10 => DmValueType::REAL,
         11 => DmValueType::DOUBLE,
         12 => DmValueType::BLOB,
+        // From DM's JDBC type table, which matches every code measured here; DM 8.1 itself
+        // returns BOOLEAN as INT.
+        13 => DmValueType::BOOLEAN,
         14 => DmValueType::DATE,
         15 => DmValueType::TIME,
         // DATETIME, TIMESTAMP and TIMESTAMP WITH LOCAL TIME ZONE (scale flag 0x1000).
@@ -858,6 +861,7 @@ mod tests {
             (10, DmValueType::REAL),
             (11, DmValueType::DOUBLE),
             (12, DmValueType::BLOB),
+            (13, DmValueType::BOOLEAN),
             (14, DmValueType::DATE),
             (15, DmValueType::TIME),
             (16, DmValueType::TIMESTAMP),

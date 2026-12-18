@@ -1704,16 +1704,14 @@ pub fn decode_value(ty: DmValueType, data: &[u8], lob_meta: Option<(i32, i16)>) 
                 if let Some(interval) = DmInterval::decode(data) {
                     return Some(DmValue::Interval(interval));
                 }
-                // An interval written as text, such as "1-2" or "-1 2:3:4.5", stays text. Packed
-                // bytes read as text would be control characters, so only that alphabet passes.
+                // An interval written as text, such as "1-2" or a full literal, stays text. Packed
+                // bytes always hold a control byte, so only printable text passes.
                 return std::str::from_utf8(data)
                     .ok()
                     .map(str::trim)
                     .filter(|text| {
                         text.bytes().any(|b| b.is_ascii_digit())
-                            && text
-                                .bytes()
-                                .all(|b| b.is_ascii_digit() || b" :.+-".contains(&b))
+                            && text.bytes().all(|b| (0x20..0x7F).contains(&b))
                     })
                     .map(|text| DmValue::Text(text.to_string()));
             }
@@ -1921,6 +1919,11 @@ mod tests {
         assert_eq!(
             decode_value(DmValueType::INTERVAL_DT, b"-1 2:3:4.5", None),
             Some(DmValue::Text("-1 2:3:4.5".into()))
+        );
+        let literal = "INTERVAL '1-2' YEAR(2) TO MONTH";
+        assert_eq!(
+            decode_value(DmValueType::INTERVAL_YM, literal.as_bytes(), None),
+            Some(DmValue::Text(literal.into()))
         );
         assert_eq!(
             decode_value(DmValueType::INTERVAL_YM, &[1, 0, 0, 0, 2], None),
