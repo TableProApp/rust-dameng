@@ -5,7 +5,7 @@
 use crate::error::Error;
 use chrono::{NaiveDate, NaiveDateTime, NaiveTime};
 use dameng_protocol::exec::{BindValue, ParamType};
-use dameng_types::{encode_to_server, temporal, ServerEncoding};
+use dameng_types::{encode_to_server, temporal, wire, ServerEncoding};
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Param {
@@ -52,6 +52,27 @@ impl Param {
             || Param::Text(text.to_string()),
             |(value, digits)| Param::Timestamp(value, digits),
         )
+    }
+}
+
+/// Text in the binary form of the type PREPARE gives its parameter, as DM's JDBC driver binds a
+/// typed value: DM converts text to a DOUBLE inexactly and reads a date by the session's NLS
+/// format. A TIMESTAMP WITH LOCAL TIME ZONE takes the session's local value unchanged. A BIT
+/// takes `true` and `false`, which DM refuses as text.
+pub(crate) fn as_described(param: &Param, wire_type: i32, scale: i32) -> Param {
+    let Param::Text(text) = param else {
+        return param.clone();
+    };
+    let zoned = scale & wire::TIME_ZONE_SCALE != 0;
+    match wire_type {
+        wire::DOUBLE => Param::double(text),
+        wire::REAL => Param::real(text),
+        wire::DATE => Param::date(text),
+        wire::TIME if !zoned => Param::time(text),
+        wire::DATETIME | wire::DATETIME2 if !zoned => Param::timestamp(text),
+        wire::BIT | wire::BOOLEAN if text.eq_ignore_ascii_case("true") => Param::Text("1".into()),
+        wire::BIT | wire::BOOLEAN if text.eq_ignore_ascii_case("false") => Param::Text("0".into()),
+        _ => param.clone(),
     }
 }
 
@@ -158,6 +179,48 @@ mod tests {
             Param::Timestamp(_, 9)
         ));
         assert_eq!(Param::timestamp("soon"), Param::Text("soon".into()));
+    }
+
+    #[test]
+    fn text_takes_the_type_its_parameter_is_described_as() {
+        let text = |value: &str| Param::Text(value.into());
+        assert_eq!(
+            as_described(&text("0.1"), wire::DOUBLE, 0),
+            Param::Double(0.1)
+        );
+        assert_eq!(as_described(&text("1.5"), wire::REAL, 0), Param::Real(1.5));
+        assert_eq!(
+            as_described(&text("2024-02-29"), wire::DATE, 0),
+            Param::Date(NaiveDate::from_ymd_opt(2024, 2, 29).unwrap())
+        );
+        assert!(matches!(
+            as_described(&text("10:00:00.5"), wire::TIME, 3),
+            Param::Time(_)
+        ));
+        assert!(matches!(
+            as_described(&text("2024-02-29 10:00:00"), wire::DATETIME, 6),
+            Param::Timestamp(_, 0)
+        ));
+        let local = wire::LOCAL_TIME_ZONE_SCALE | 6;
+        assert!(matches!(
+            as_described(&text("2024-02-29 10:00:00"), wire::DATETIME, local),
+            Param::Timestamp(_, 0)
+        ));
+        let zoned = wire::TIME_ZONE_SCALE | 6;
+        assert_eq!(
+            as_described(&text("2024-02-29 10:00:00"), wire::DATETIME, zoned),
+            text("2024-02-29 10:00:00")
+        );
+        assert_eq!(as_described(&text("TRUE"), wire::BIT, 0), text("1"));
+        assert_eq!(as_described(&text("false"), wire::BIT, 0), text("0"));
+        assert_eq!(as_described(&text("1"), wire::BIT, 0), text("1"));
+        assert_eq!(as_described(&text("0.1"), wire::DECIMAL, 2), text("0.1"));
+        assert_eq!(as_described(&text("abc"), wire::DOUBLE, 0), text("abc"));
+        assert_eq!(
+            as_described(&Param::Bytes(vec![1]), wire::DOUBLE, 0),
+            Param::Bytes(vec![1])
+        );
+        assert_eq!(as_described(&Param::Null, wire::DATE, 0), Param::Null);
     }
 
     #[test]

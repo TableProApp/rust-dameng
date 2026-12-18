@@ -677,12 +677,7 @@ impl Client {
         self.cancel.store(false, Ordering::SeqCst);
         let encoding = self.session.encoding;
         let sql = encode_to_server(encoding, sql).map_err(|c| param::unencodable(c, encoding))?;
-        let threshold = exec::lob_threshold(self.session.message_version);
-        let bound = params
-            .iter()
-            .map(|param| param::bind(param, encoding, threshold))
-            .collect::<Result<Vec<_>, _>>()?;
-        if bound.len() > usize::from(u16::MAX) {
+        if params.len() > usize::from(u16::MAX) {
             return Err(Error::client("A statement takes at most 65535 parameters."));
         }
         let max_rows = if row_cap > 0 {
@@ -703,13 +698,13 @@ impl Client {
         };
         let timeout = (timeout_seconds > 0)
             .then(|| Duration::from_secs(u64::from(timeout_seconds)) + TIMEOUT_GRACE);
-        let (reply, described) = if bound.iter().any(|b| matches!(b, Bound::Long { .. })) {
-            self.execute_long(&sql, bound, options, timeout)?
-        } else {
+        let (reply, described) = if params.is_empty() {
             (
-                self.execute_direct(&sql, bound, options, timeout)?,
+                self.execute_direct(&sql, Vec::new(), options, timeout)?,
                 Vec::new(),
             )
+        } else {
+            self.execute_prepared(&sql, params, options, timeout)?
         };
         let reply = self.check(reply)?;
         let parsed = reply::parse_exec(&reply, self.layout(), &described)
@@ -762,12 +757,13 @@ impl Client {
         self.round_trip(&request, wait)
     }
 
-    /// A long value goes as a CLOB or BLOB, as DM's JDBC driver sends it (`J2DB.isOffRow`), only
-    /// when PREPARE describes its parameter as one; otherwise it goes inline.
-    fn execute_long(
+    /// Every value is bound in the type PREPARE describes for its parameter, as DM's JDBC driver
+    /// binds it. A long value goes as a CLOB or BLOB (`J2DB.isOffRow`) only when its parameter
+    /// is one; otherwise it goes inline.
+    fn execute_prepared(
         &mut self,
         sql: &[u8],
-        bound: Vec<Bound>,
+        params: &[Param],
         options: ExecOptions,
         timeout: Option<Duration>,
     ) -> Result<(Reply, Vec<ColumnDesc>), Error> {
@@ -777,6 +773,18 @@ impl Client {
         let prepared =
             reply::parse_prepare(&reply, self.layout()).map_err(|error| self.protocol(error))?;
         let encoding = self.session.encoding;
+        let threshold = exec::lob_threshold(self.session.message_version);
+        let bound = params
+            .iter()
+            .enumerate()
+            .map(|(index, param)| {
+                let param = match prepared.params.get(index) {
+                    Some(desc) => param::as_described(param, desc.wire_type, desc.scale),
+                    None => param.clone(),
+                };
+                param::bind(&param, encoding, threshold)
+            })
+            .collect::<Result<Vec<_>, _>>()?;
         let mut lobs = Vec::new();
         let mut inline = Vec::with_capacity(bound.len());
         for (index, bound) in bound.into_iter().enumerate() {
