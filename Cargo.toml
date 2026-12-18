@@ -4,6 +4,4 @@ members = [
     "dameng-protocol",
     "dameng-types",
     "dameng",
-    "tokio-dameng",
-    "dameng-macros"
 ]
