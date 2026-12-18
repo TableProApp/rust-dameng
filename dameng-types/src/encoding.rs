@@ -76,7 +76,12 @@ pub fn encode_to_server(server_encoding: ServerEncoding, s: &str) -> Result<Vec<
         rest = &rest[read..];
         match result {
             EncoderResult::InputEmpty => return round_trips(server_encoding, s, out),
-            EncoderResult::Unmappable(character) => return Err(character),
+            EncoderResult::Unmappable(character) => {
+                // A lossy character earlier in the text is the first one that cannot be kept.
+                let encoded = &s[..s.len() - rest.len() - character.len_utf8()];
+                round_trips(server_encoding, encoded, out)?;
+                return Err(character);
+            }
             EncoderResult::OutputFull => out.reserve(rest.len().max(16) * 4),
         }
     }
@@ -207,6 +212,14 @@ mod tests {
         assert_eq!(
             encode_to_server(ServerEncoding::Gb18030, "a\u{E843}b"),
             Err('\u{E843}')
+        );
+        assert_eq!(
+            encode_to_server(ServerEncoding::Gb18030, "\u{E843}\u{E5E5}"),
+            Err('\u{E843}')
+        );
+        assert_eq!(
+            encode_to_server(ServerEncoding::Gb18030, "a\u{E5E5}"),
+            Err('\u{E5E5}')
         );
         assert!(encode_to_server(ServerEncoding::Gb18030, "\u{9FB9}").is_ok());
         let kept = encode_to_server(ServerEncoding::Gb18030, "\u{E000}").unwrap();

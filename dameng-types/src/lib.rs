@@ -906,6 +906,35 @@ impl ToDmValue for chrono::NaiveDateTime {
     }
 }
 
+impl ToDmValue for chrono::DateTime<chrono::FixedOffset> {
+    fn to_dm_value(&self) -> DmValue {
+        DmValue::TimestampTz(*self)
+    }
+}
+
+impl ToDmValue for DmInterval {
+    fn to_dm_value(&self) -> DmValue {
+        DmValue::Interval(*self)
+    }
+}
+
+impl DmValue {
+    /// The text DM casts to a column of this type, for the values a bind has no binary form
+    /// for: zoned times and intervals.
+    pub fn cast_text(&self) -> Option<String> {
+        match self {
+            DmValue::TimeTz(time, offset) => {
+                Some(format!("{} {offset}", time.format("%H:%M:%S%.f")))
+            }
+            DmValue::TimestampTz(value) => {
+                Some(value.format("%Y-%m-%d %H:%M:%S%.f %:z").to_string())
+            }
+            DmValue::Interval(interval) => Some(interval.value_text()),
+            _ => None,
+        }
+    }
+}
+
 /// Encode a Rust value to DM protocol bytes.
 pub fn encode_value(ty: DmValueType, value: &DmValue) -> Vec<u8> {
     match ty {
@@ -1002,12 +1031,8 @@ pub fn encode_value(ty: DmValueType, value: &DmValue) -> Vec<u8> {
                     .to_string()
                     .as_bytes()
                     .to_vec()
-            } else if let DmValue::TimeTz(time, offset) = value {
-                format!("{} {offset}", time.format("%H:%M:%S%.f")).into_bytes()
-            } else if let DmValue::TimestampTz(ts) = value {
-                ts.format("%Y-%m-%d %H:%M:%S%.f %:z")
-                    .to_string()
-                    .into_bytes()
+            } else if let Some(text) = value.cast_text() {
+                text.into_bytes()
             } else if let DmValue::Text(v) = value {
                 v.as_bytes().to_vec()
             } else {

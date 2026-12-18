@@ -162,32 +162,11 @@ fn make_bind_param(value: dameng_types::DmValue) -> dameng_protocol::message::Bi
             direction: dameng_protocol::message::ParameterDirection::Input,
             value: Some(ts.format("%Y-%m-%d %H:%M:%S").to_string().into_bytes()),
         },
-        // BIND_EXEC2 carries the type code on the wire, and no code there means a zoned time or an
-        // interval in this crate's numbering. As VARCHAR text the server casts each to its column.
-        dameng_types::DmValue::TimeTz(time, offset) => dameng_protocol::message::BindParam {
-            type_name: "VARCHAR".to_string(),
-            type_code: 3,
-            precision: 0,
-            scale: 0,
-            direction: dameng_protocol::message::ParameterDirection::Input,
-            value: Some(format!("{} {}", time.format("%H:%M:%S%.f"), offset).into_bytes()),
-        },
-        dameng_types::DmValue::TimestampTz(ts) => dameng_protocol::message::BindParam {
-            type_name: "VARCHAR".to_string(),
-            type_code: 3,
-            precision: 0,
-            scale: 0,
-            direction: dameng_protocol::message::ParameterDirection::Input,
-            value: Some(ts.format("%Y-%m-%d %H:%M:%S%.f %:z").to_string().into_bytes()),
-        },
-        dameng_types::DmValue::Interval(interval) => dameng_protocol::message::BindParam {
-            type_name: "VARCHAR".to_string(),
-            type_code: 3,
-            precision: 0,
-            scale: 0,
-            direction: dameng_protocol::message::ParameterDirection::Input,
-            value: Some(interval.value_text().into_bytes()),
-        },
+        value @ (dameng_types::DmValue::TimeTz(..)
+        | dameng_types::DmValue::TimestampTz(_)
+        | dameng_types::DmValue::Interval(_)) => {
+            make_bind_param(dameng_types::DmValue::Text(value.cast_text().unwrap_or_default()))
+        }
     }
 }
 

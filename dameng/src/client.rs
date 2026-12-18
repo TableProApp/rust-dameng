@@ -183,25 +183,21 @@ fn to_bind_param(value: &dyn dameng_types::ToDmValue) -> BindParam {
             direction: ParameterDirection::Input,
             value: Some(ts.format("%Y-%m-%d %H:%M:%S%.f").to_string().into_bytes()),
         },
-        dameng_types::DmValue::TimeTz(time, offset) => BindParam {
+        zoned @ dameng_types::DmValue::TimeTz(..) => BindParam {
             type_name: "TIME WITH TIME ZONE".to_string(),
             type_code: 11,
             precision: 0,
             scale: 0,
             direction: ParameterDirection::Input,
-            value: Some(format!("{} {}", time.format("%H:%M:%S%.f"), offset).into_bytes()),
+            value: zoned.cast_text().map(String::into_bytes),
         },
-        dameng_types::DmValue::TimestampTz(ts) => BindParam {
+        zoned @ dameng_types::DmValue::TimestampTz(_) => BindParam {
             type_name: "DATETIME WITH TIME ZONE".to_string(),
             type_code: 12,
             precision: 0,
             scale: 0,
             direction: ParameterDirection::Input,
-            value: Some(
-                ts.format("%Y-%m-%d %H:%M:%S%.f %:z")
-                    .to_string()
-                    .into_bytes(),
-            ),
+            value: zoned.cast_text().map(String::into_bytes),
         },
         dameng_types::DmValue::Interval(interval) => BindParam {
             type_name: "INTERVAL".to_string(),
@@ -1660,6 +1656,27 @@ pub fn build_message(msg_type: u8, handle: u32, payload: &[u8]) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn zoned_times_and_intervals_bind_as_literals_dm_parses() {
+        let ts = chrono::DateTime::parse_from_rfc3339("2024-05-06T12:34:56.5-05:30").unwrap();
+        let interval = match dameng_types::decode_value(
+            dameng_types::DmValueType::INTERVAL_DT,
+            &[
+                0xFF, 0xFF, 0xFF, 0xFF, 0xFE, 0xFF, 0xFF, 0xFF, 0xFD, 0xFF, 0xFF, 0xFF, 0xFC, 0xFF,
+                0xFF, 0xFF, 0xE0, 0x5E, 0xF8, 0xFF, 0x96, 0x06, 0x00, 0x00,
+            ],
+            None,
+        ) {
+            Some(dameng_types::DmValue::Interval(interval)) => interval,
+            other => panic!("{other:?}"),
+        };
+        let params = [to_bind_param(&ts), to_bind_param(&interval)];
+        assert_eq!(
+            Client::substitute_params("VALUES (?, ?)", &params),
+            "VALUES ('2024-05-06 12:34:56.500 -05:30', INTERVAL -'1 2:3:4.500000' DAY(9) TO SECOND(6))"
+        );
+    }
 
     #[test]
     fn substitute_params_keeps_non_ascii_text_intact() {

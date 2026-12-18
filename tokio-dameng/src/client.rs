@@ -150,6 +150,9 @@ fn to_bind_param(value: &dyn dameng_types::ToDmValue) -> dameng_protocol::messag
             direction: dameng_protocol::message::ParameterDirection::Input,
             value: Some(dec.to_string().into_bytes()),
         },
+        value @ (dameng_types::DmValue::TimeTz(..)
+        | dameng_types::DmValue::TimestampTz(_)
+        | dameng_types::DmValue::Interval(_)) => to_bind_param(&value.cast_text().unwrap_or_default()),
         _ => dameng_protocol::message::BindParam {
             type_name: "INT".to_string(),
             type_code: 4,

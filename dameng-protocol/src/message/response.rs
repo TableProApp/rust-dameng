@@ -86,7 +86,8 @@ use dameng_types::{DmValue, DmValueType};
 /// An unknown code yields 0, which leaves the value undecoded rather than misread.
 fn wire_type_to_code(wire: u32) -> i32 {
     let value_type = match wire {
-        1 => DmValueType::CHAR,
+        // CHAR(1) to CHAR(7) arrive as 0, CHAR(8) and longer as 1 (DM 8.1).
+        0 | 1 => DmValueType::CHAR,
         2 => DmValueType::VARCHAR,
         3 => DmValueType::BIT,
         5 => DmValueType::TINYINT,
@@ -845,6 +846,7 @@ mod tests {
     #[test]
     fn wire_codes_decide_the_value_type() {
         let cases = [
+            (0, DmValueType::CHAR),
             (1, DmValueType::CHAR),
             (2, DmValueType::VARCHAR),
             (3, DmValueType::BIT),
@@ -892,6 +894,7 @@ mod tests {
             column(11, "FLOAT"),
             column(10, "REAL"),
             column(5, "BYTE"),
+            column(0, "CHAR"),
         ];
         let data = inline_row(&[
             &hex("C4E3BAC3202020202020"),
@@ -901,6 +904,7 @@ mod tests {
             &hex("000000000000F83F"),
             &hex("0000C03F"),
             &hex("FB"),
+            &hex("D6D02020"),
         ]);
         let rows = parse_inline_rows(&data, 0, &columns, ServerEncoding::Gb18030);
         let row = &rows[0];
@@ -922,6 +926,10 @@ mod tests {
         assert_eq!(row.get(4, &columns), Some(DmValue::Double(1.5)));
         assert_eq!(row.get(5, &columns), Some(DmValue::Float(1.5)));
         assert_eq!(row.get(6, &columns), Some(DmValue::TinyInt(-5)));
+        assert_eq!(
+            row.get(7, &columns),
+            Some(DmValue::Text("中  ".to_string()))
+        );
     }
 
     // A 130-byte TEXT has 0x82 in its length, which a decode of the whole value replaced

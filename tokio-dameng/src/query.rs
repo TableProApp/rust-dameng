@@ -77,6 +77,11 @@ impl<'a> Query<'a> {
                     value: None,
                 });
             }
+            value @ (dameng_types::DmValue::TimeTz(..)
+            | dameng_types::DmValue::TimestampTz(_)
+            | dameng_types::DmValue::Interval(_)) => {
+                return self.bind(dameng_types::DmValue::Text(value.cast_text().unwrap_or_default()));
+            }
             _ => {
                 self.params.push(dameng_protocol::message::BindParam {
                     type_name: "VARCHAR".to_string(),
