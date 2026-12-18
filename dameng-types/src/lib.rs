@@ -912,6 +912,12 @@ impl ToDmValue for chrono::DateTime<chrono::FixedOffset> {
     }
 }
 
+impl ToDmValue for (chrono::NaiveTime, chrono::FixedOffset) {
+    fn to_dm_value(&self) -> DmValue {
+        DmValue::TimeTz(self.0, self.1)
+    }
+}
+
 impl ToDmValue for DmInterval {
     fn to_dm_value(&self) -> DmValue {
         DmValue::Interval(*self)
@@ -923,10 +929,19 @@ impl DmValue {
     /// for: zoned times and intervals.
     pub fn cast_text(&self) -> Option<String> {
         match self {
+            // DM offsets are whole minutes; a second-level offset moves into the wall time so the
+            // instant survives the rounding `%:z` would do.
             DmValue::TimeTz(time, offset) => {
+                let spare = offset.local_minus_utc() % 60;
+                let offset = chrono::FixedOffset::east_opt(offset.local_minus_utc() - spare)?;
+                let time = *time - chrono::Duration::seconds(i64::from(spare));
                 Some(format!("{} {offset}", time.format("%H:%M:%S%.f")))
             }
             DmValue::TimestampTz(value) => {
+                let spare = value.offset().local_minus_utc() % 60;
+                let offset =
+                    chrono::FixedOffset::east_opt(value.offset().local_minus_utc() - spare)?;
+                let value = value.with_timezone(&offset);
                 Some(value.format("%Y-%m-%d %H:%M:%S%.f %:z").to_string())
             }
             DmValue::Interval(interval) => Some(interval.value_text()),
@@ -1862,6 +1877,25 @@ mod tests {
             &DmValue::Text("-1 2:3:4.5".into()),
         );
         assert_eq!(dt, hex("FFFFFFFFFEFFFFFFFDFFFFFFFCFFFFFFE05EF8FF96060000"));
+    }
+
+    #[test]
+    fn second_level_offsets_keep_the_instant() {
+        use chrono::TimeZone;
+        let ts = chrono::FixedOffset::east_opt(30)
+            .unwrap()
+            .with_ymd_and_hms(2024, 5, 6, 12, 0, 0)
+            .unwrap();
+        assert_eq!(
+            DmValue::TimestampTz(ts).cast_text().unwrap(),
+            "2024-05-06 11:59:30 +00:00"
+        );
+        let offset = chrono::FixedOffset::east_opt(-(5 * 3600 + 30 * 60 + 15)).unwrap();
+        let time = chrono::NaiveTime::from_hms_opt(12, 0, 0).unwrap();
+        assert_eq!(
+            (time, offset).to_dm_value().cast_text().unwrap(),
+            "12:00:15 -05:30"
+        );
     }
 
     #[test]
