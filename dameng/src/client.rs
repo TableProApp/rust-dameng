@@ -481,10 +481,11 @@ impl Client {
         self.end_transaction(exec::rollback())
     }
 
-    /// DM's JDBC isValid: a trivial query on the session's statement handle.
+    /// DM's JDBC isValid: a trivial query on the session's statement handle. No FROM: an unqualified DUAL resolves
+    /// through the session's schema, where an object of that name could answer instead.
     pub fn ping(&mut self) -> Result<(), Error> {
         let limit = self.options.connect_timeout;
-        self.simple_statement("SELECT 1 FROM DUAL", limit)
+        self.simple_statement("SELECT 1", limit)
     }
 
     /// Frees the statement handle, waiting briefly for the answer, then closes the socket.
