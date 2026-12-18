@@ -103,7 +103,9 @@ impl ExecReply {
     }
 }
 
-pub fn parse_exec(reply: &Reply, layout: Layout) -> Result<ExecReply> {
+/// `described` holds the columns a PREPARE reply gave: an EXECUTE2 reply to a prepared query
+/// carries rows with a column count of 0 (DM's JDBC driver, `f.s()`).
+pub fn parse_exec(reply: &Reply, layout: Layout, described: &[ColumnDesc]) -> Result<ExecReply> {
     let header = &reply.header;
     let sql_type = header.i16(20);
     let column_count = header.i16(22);
@@ -157,8 +159,11 @@ pub fn parse_exec(reply: &Reply, layout: Layout) -> Result<ExecReply> {
         sql_type::SELECT | sql_type::BLOCK => {
             if column_count > 0 {
                 parsed.columns = parse_columns(&mut reader, column_count, layout)?;
+            } else if !described.is_empty() {
+                parsed.columns = described.to_vec();
+                parsed.column_count = described.len();
             }
-            parsed.rows = parse_rows(&mut reader, fetched, column_count, layout)?;
+            parsed.rows = parse_rows(&mut reader, fetched, parsed.column_count, layout)?;
         }
         sql_type::SET_TIME_ZONE => parsed.time_zone_minutes = Some(reader.i16()?),
         sql_type::SET_SCHEMA => parsed.schema = Some(reader.bytes_u32()?.to_vec()),
@@ -231,6 +236,69 @@ pub fn parse_columns(
         }
     }
     Ok(columns)
+}
+
+/// A statement parameter as the server described it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ParamDesc {
+    pub wire_type: i32,
+    pub precision: i32,
+    pub scale: i32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PrepareReply {
+    pub sql_type: i16,
+    pub params: Vec<ParamDesc>,
+    pub columns: Vec<ColumnDesc>,
+}
+
+/// The reply to PREPARE (5) and PRE_EXEC (90): parameter descriptors, then column descriptors
+/// (DM's JDBC driver, `z.s()` and `z.h()`).
+pub fn parse_prepare(reply: &Reply, layout: Layout) -> Result<PrepareReply> {
+    let header = &reply.header;
+    let sql_type = header.i16(20);
+    let param_count = usize::from(header.u16(22));
+    let column_count = header.i16(24);
+    let column_count = usize::try_from(column_count)
+        .map_err(|_| Error::Malformed(format!("column count {column_count}")))?;
+    let mut reader = Reader::new(&reply.body);
+    let mut params = Vec::with_capacity(param_count);
+    for _ in 0..param_count {
+        let wire_type = reader.i32()?;
+        let precision = reader.i32()?;
+        let scale = reader.i32()?;
+        reader.skip(4)?; // nullable
+        let flags = reader.i16()?;
+        reader.skip(6)?; // unused, io type
+        let lengths = [reader.u16()?, reader.u16()?, reader.u16()?, reader.u16()?];
+        for length in lengths {
+            reader.skip(usize::from(length))?;
+        }
+        if flags & FLAG_LOB != 0 {
+            reader.skip(6)?;
+        }
+        if flags & FLAG_FULL_ENCRYPT != 0 {
+            reader.skip(4)?;
+            reader.bytes_u16()?;
+        }
+        params.push(ParamDesc {
+            wire_type,
+            precision,
+            scale,
+        });
+    }
+    for param in &params {
+        if dameng_wire_is_complex(param.wire_type, param.scale) {
+            parse_complex(&mut reader)?;
+        }
+    }
+    let columns = parse_columns(&mut reader, column_count, layout)?;
+    Ok(PrepareReply {
+        sql_type,
+        params,
+        columns,
+    })
 }
 
 fn dameng_wire_is_complex(wire_type: i32, scale: i32) -> bool {
@@ -372,7 +440,7 @@ mod tests {
 
     #[test]
     fn object_columns_keep_the_rows_aligned() {
-        let parsed = parse_exec(&reply(160, 3, 2, 2, 0, hex(OBJECT_REPLY)), LAYOUT).unwrap();
+        let parsed = parse_exec(&reply(160, 3, 2, 2, 0, hex(OBJECT_REPLY)), LAYOUT, &[]).unwrap();
         assert_eq!(parsed.columns.len(), 3);
         let object = &parsed.columns[1];
         assert_eq!(object.wire_type, 12);
@@ -444,7 +512,7 @@ mod tests {
         body.extend(column(b"TS", 16, 0x1006, 0));
         body.extend(row(&[Some(b""), None, Some(&[1, 2, 3, 4, 5, 6, 7, 8])]));
         body.extend(row(&[None, Some(b"x"), None]));
-        let parsed = parse_exec(&reply(160, 3, UNFINISHED, 2, 12, body), LAYOUT).unwrap();
+        let parsed = parse_exec(&reply(160, 3, UNFINISHED, 2, 12, body), LAYOUT, &[]).unwrap();
         assert_eq!(parsed.print, b"hello\nworld\n");
         assert_eq!(parsed.rows[0][0], Some(Vec::new()));
         assert_eq!(parsed.rows[0][1], None);
@@ -463,7 +531,7 @@ mod tests {
         body.extend([0xFF, 0xFF]);
         body.extend(70000i32.to_le_bytes());
         body.extend(vec![b'a'; 70000]);
-        let parsed = parse_exec(&reply(160, 1, 1, 1, 0, body), LAYOUT).unwrap();
+        let parsed = parse_exec(&reply(160, 1, 1, 1, 0, body), LAYOUT, &[]).unwrap();
         assert_eq!(parsed.rows[0][0].as_ref().map(Vec::len), Some(70000));
     }
 
@@ -471,20 +539,28 @@ mod tests {
     // BEGIN PRINT 'hello'; PRINT 'world'; END;
     #[test]
     fn short_replies_parse() {
-        let schema =
-            parse_exec(&reply(153, 0, 0, 0, 0, hex("06000000535953444241")), LAYOUT).unwrap();
+        let schema = parse_exec(
+            &reply(153, 0, 0, 0, 0, hex("06000000535953444241")),
+            LAYOUT,
+            &[],
+        )
+        .unwrap();
         assert_eq!(schema.schema.as_deref(), Some(&b"SYSDBA"[..]));
-        let zone = parse_exec(&reply(165, 0, 0, 0, 0, hex("a401")), LAYOUT).unwrap();
+        let zone = parse_exec(&reply(165, 0, 0, 0, 0, hex("a401")), LAYOUT, &[]).unwrap();
         assert_eq!(zone.time_zone_minutes, Some(420));
-        let print =
-            parse_exec(&reply(162, 0, 0, 0, 12, b"hello\nworld\n".to_vec()), LAYOUT).unwrap();
+        let print = parse_exec(
+            &reply(162, 0, 0, 0, 12, b"hello\nworld\n".to_vec()),
+            LAYOUT,
+            &[],
+        )
+        .unwrap();
         assert_eq!(print.print, b"hello\nworld\n");
         assert!(!print.has_result_set());
     }
 
     #[test]
     fn dml_replies_skip_the_rowid() {
-        let parsed = parse_exec(&reply(157, 0, 1000, 0, 0, vec![0; 12]), LAYOUT).unwrap();
+        let parsed = parse_exec(&reply(157, 0, 1000, 0, 0, vec![0; 12]), LAYOUT, &[]).unwrap();
         assert_eq!(parsed.update_count, 1000);
     }
 
@@ -503,6 +579,57 @@ mod tests {
     fn a_columnar_result_is_refused() {
         let mut r = reply(160, 1, 1, 0, 0, Vec::new());
         r.header.0[43] = 2;
-        assert!(parse_exec(&r, LAYOUT).is_err());
+        assert!(parse_exec(&r, LAYOUT, &[]).is_err());
+    }
+
+    // PREPARE of `SELECT ? AS X, 2 AS Y FROM DUAL` on DM 8.1, then its EXECUTE2 reply, which
+    // carries the row with a column count of 0.
+    #[test]
+    fn prepared_queries_take_their_columns_from_prepare() {
+        let mut header = [0u8; 64];
+        header[20..22].copy_from_slice(&160i16.to_le_bytes());
+        header[22..24].copy_from_slice(&1u16.to_le_bytes());
+        header[24..26].copy_from_slice(&2i16.to_le_bytes());
+        let prepared = parse_prepare(
+            &Reply {
+                header: Header(header),
+                body: hex(concat!(
+                    "02000000ff7f0000000000000100000008000000000000000000000000000000",
+                    "02000000ff7f00000000000001000000040000000000010001000700000000005856415243484152",
+                    "0000",
+                    "070000000400000000000000010000000400000000000100010007000000000059494e5445474552",
+                    "0000",
+                    "00"
+                )),
+            },
+            LAYOUT,
+        )
+        .unwrap();
+        assert_eq!(prepared.sql_type, 160);
+        assert_eq!(
+            prepared.params,
+            vec![ParamDesc {
+                wire_type: 2,
+                precision: 32767,
+                scale: 0
+            }]
+        );
+        let names: Vec<_> = prepared.columns.iter().map(|c| c.name.clone()).collect();
+        assert_eq!(names, vec![b"X".to_vec(), b"Y".to_vec()]);
+
+        let executed = reply(
+            160,
+            0,
+            1,
+            1,
+            0,
+            hex("1d00000000000000000000000000120017000300616263040002000000"),
+        );
+        let parsed = parse_exec(&executed, LAYOUT, &prepared.columns).unwrap();
+        assert_eq!(parsed.columns.len(), 2);
+        assert_eq!(
+            parsed.rows,
+            vec![vec![Some(b"abc".to_vec()), Some(vec![2, 0, 0, 0])]]
+        );
     }
 }

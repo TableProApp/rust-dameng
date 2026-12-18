@@ -1,10 +1,11 @@
 //! Parameters and their wire form: typed values in DM's binary encoding, text in the server
-//! charset, and text or bytes past the LOB threshold as LOB chunks.
+//! charset, and text or bytes past the LOB threshold held whole until the server describes the
+//! parameter.
 
 use crate::error::Error;
 use chrono::{NaiveDate, NaiveDateTime, NaiveTime};
-use dameng_protocol::exec::{BindValue, ParamType, LOB_CHUNK};
-use dameng_types::{encode_to_server, encode_to_server_chunks, temporal, ServerEncoding};
+use dameng_protocol::exec::{BindValue, ParamType};
+use dameng_types::{encode_to_server, temporal, ServerEncoding};
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Param {
@@ -56,13 +57,25 @@ impl Param {
 
 pub(crate) enum Bound {
     Inline(ParamType, BindValue),
-    Lob(ParamType, Vec<Vec<u8>>),
+    /// Text or bytes past the LOB threshold. They go as a CLOB or BLOB only when the server
+    /// describes the parameter as one, as DM's JDBC driver does: DM 8.1 refuses a CLOB bound to a
+    /// VARCHAR parameter with -2201 (measured). `text` keeps the characters, for chunks cut on
+    /// whole characters.
+    Long {
+        text: Option<String>,
+        bytes: Vec<u8>,
+    },
 }
 
 impl Bound {
-    pub(crate) fn param_type(&self) -> ParamType {
+    pub(crate) fn inline(self) -> (ParamType, BindValue) {
         match self {
-            Bound::Inline(param_type, _) | Bound::Lob(param_type, _) => *param_type,
+            Bound::Inline(param_type, value) => (param_type, value),
+            Bound::Long {
+                text: Some(_),
+                bytes,
+            } => (ParamType::VARCHAR, BindValue::Data(bytes)),
+            Bound::Long { text: None, bytes } => (ParamType::VARBINARY, BindValue::Data(bytes)),
         }
     }
 }
@@ -87,17 +100,18 @@ pub(crate) fn bind(
         Param::Text(text) => {
             let bytes = encode_to_server(encoding, text).map_err(|c| unencodable(c, encoding))?;
             if bytes.len() > lob_threshold {
-                let chunks = encode_to_server_chunks(encoding, text, LOB_CHUNK)
-                    .map_err(|c| unencodable(c, encoding))?;
-                Bound::Lob(ParamType::CLOB, chunks)
+                Bound::Long {
+                    text: Some(text.clone()),
+                    bytes,
+                }
             } else {
                 inline(ParamType::VARCHAR, bytes)
             }
         }
-        Param::Bytes(bytes) if bytes.len() > lob_threshold => Bound::Lob(
-            ParamType::BLOB,
-            bytes.chunks(LOB_CHUNK).map(<[u8]>::to_vec).collect(),
-        ),
+        Param::Bytes(bytes) if bytes.len() > lob_threshold => Bound::Long {
+            text: None,
+            bytes: bytes.clone(),
+        },
         Param::Bytes(bytes) => inline(ParamType::VARBINARY, bytes.clone()),
         Param::Double(value) => inline(ParamType::DOUBLE, value.to_le_bytes().to_vec()),
         Param::Real(value) => inline(ParamType::REAL, value.to_le_bytes().to_vec()),
@@ -121,7 +135,7 @@ mod tests {
     fn inline(bound: Bound) -> (ParamType, BindValue) {
         match bound {
             Bound::Inline(param_type, value) => (param_type, value),
-            Bound::Lob(..) => panic!("expected an inline bind"),
+            Bound::Long { .. } => panic!("expected an inline bind"),
         }
     }
 
@@ -204,34 +218,26 @@ mod tests {
     }
 
     #[test]
-    fn long_values_go_as_lob_chunks_past_the_threshold() {
+    fn long_values_are_held_whole_past_the_threshold() {
         let at = "a".repeat(16384);
         assert!(matches!(
-            bind(&Param::Text(at.clone()), ServerEncoding::Utf8, 16384).unwrap(),
+            bind(&Param::Text(at), ServerEncoding::Utf8, 16384).unwrap(),
             Bound::Inline(..)
         ));
         let over = "中".repeat(6000);
-        let Bound::Lob(ty, chunks) =
+        let Bound::Long { text, bytes } =
             bind(&Param::Text(over.clone()), ServerEncoding::Utf8, 16384).unwrap()
         else {
             panic!()
         };
-        assert_eq!(ty, ParamType::CLOB);
-        assert_eq!(chunks.concat(), over.as_bytes());
+        assert_eq!((text.as_deref(), bytes.len()), (Some(over.as_str()), 18000));
         // GB18030 holds the same text in 12000 bytes, under the threshold.
         assert!(matches!(
             bind(&Param::Text(over), ServerEncoding::Gb18030, 16384).unwrap(),
             Bound::Inline(..)
         ));
-        let Bound::Lob(ty, chunks) =
-            bind(&Param::Bytes(vec![1; 70000]), ServerEncoding::Utf8, 16384).unwrap()
-        else {
-            panic!()
-        };
-        assert_eq!(ty, ParamType::BLOB);
-        assert_eq!(
-            chunks.iter().map(Vec::len).collect::<Vec<_>>(),
-            vec![32000, 32000, 6000]
-        );
+        let long = bind(&Param::Bytes(vec![1; 70000]), ServerEncoding::Utf8, 16384).unwrap();
+        assert!(matches!(&long, Bound::Long { text: None, bytes } if bytes.len() == 70000));
+        assert_eq!(long.inline().0, ParamType::VARBINARY);
     }
 }

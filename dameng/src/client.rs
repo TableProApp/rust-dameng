@@ -14,7 +14,9 @@ use dameng_protocol::lob::{self, LobCursor, LobLayout, LobReadRequest};
 use dameng_protocol::reply::{self, ColumnDesc, ExecReply, Layout};
 use dameng_protocol::startup::{self, ServerTls};
 use dameng_protocol::{fetch, login, Reply, Request};
-use dameng_types::{decode_from_server, encode_to_server, wire, ServerEncoding};
+use dameng_types::{
+    decode_from_server, encode_to_server, encode_to_server_chunks, wire, ServerEncoding,
+};
 use std::net::{TcpStream, ToSocketAddrs};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -701,26 +703,17 @@ impl Client {
         };
         let timeout = (timeout_seconds > 0)
             .then(|| Duration::from_secs(u64::from(timeout_seconds)) + TIMEOUT_GRACE);
-        let types: Vec<ParamType> = bound.iter().map(Bound::param_type).collect();
-
-        let reply = if bound.iter().any(|b| matches!(b, Bound::Lob(..))) {
-            self.execute_with_lobs(&sql, &types, bound, options, timeout)?
+        let (reply, described) = if bound.iter().any(|b| matches!(b, Bound::Long { .. })) {
+            self.execute_long(&sql, bound, options, timeout)?
         } else {
-            let values: Vec<BindValue> = bound
-                .into_iter()
-                .filter_map(|b| match b {
-                    Bound::Inline(_, value) => Some(value),
-                    Bound::Lob(..) => None,
-                })
-                .collect();
-            let request = exec::exec_direct(self.statement, &sql, &types, &values, options)
-                .map_err(|error| self.protocol(error))?;
-            let wait = self.statement_wait(timeout);
-            self.round_trip(&request, wait)?
+            (
+                self.execute_direct(&sql, bound, options, timeout)?,
+                Vec::new(),
+            )
         };
         let reply = self.check(reply)?;
-        let parsed =
-            reply::parse_exec(&reply, self.layout()).map_err(|error| self.protocol(error))?;
+        let parsed = reply::parse_exec(&reply, self.layout(), &described)
+            .map_err(|error| self.protocol(error))?;
 
         let mut outcome = Outcome {
             warning_code: parsed.code.max(0),
@@ -754,48 +747,120 @@ impl Client {
         result.map(|()| outcome)
     }
 
-    fn execute_with_lobs(
+    fn execute_direct(
         &mut self,
         sql: &[u8],
-        types: &[ParamType],
         bound: Vec<Bound>,
         options: ExecOptions,
         timeout: Option<Duration>,
     ) -> Result<Reply, Error> {
-        let wait = self.step_wait(timeout);
-        let reply = self.round_trip(&exec::prepare(self.statement, sql, options), wait)?;
-        self.check(reply)?;
-        let wait = self.step_wait(timeout);
-        let reply = self.round_trip(&exec::pre_exec(self.statement, types), wait)?;
-        self.check(reply)?;
-        let mut values = Vec::with_capacity(bound.len());
-        for (index, bound) in bound.into_iter().enumerate() {
-            match bound {
-                Bound::Inline(_, value) => values.push(value),
-                Bound::Lob(_, chunks) => {
-                    let mut lob_ctl = exec::LOB_CTL_INITIAL;
-                    for chunk in chunks {
-                        if self.cancel_requested() {
-                            return Err(Error {
-                                cancelled: true,
-                                ..Error::client("The statement was stopped before it ran.")
-                            });
-                        }
-                        let request =
-                            exec::put_data2(self.statement, index as u16, &lob_ctl, &chunk);
-                        let wait = self.step_wait(timeout);
-                        let reply = self.round_trip(&request, wait)?;
-                        let reply = self.check(reply)?;
-                        lob_ctl = exec::lob_ctl(&reply).map_err(|error| self.protocol(error))?;
-                    }
-                    values.push(BindValue::Lob(lob_ctl));
-                }
-            }
-        }
-        let request = exec::execute2(self.statement, types, &values, options)
+        let (types, values): (Vec<ParamType>, Vec<BindValue>) =
+            bound.into_iter().map(Bound::inline).unzip();
+        let request = exec::exec_direct(self.statement, sql, &types, &values, options)
             .map_err(|error| self.protocol(error))?;
         let wait = self.statement_wait(timeout);
         self.round_trip(&request, wait)
+    }
+
+    /// A long value goes as a CLOB or BLOB, as DM's JDBC driver sends it (`J2DB.isOffRow`), only
+    /// when PREPARE describes its parameter as one; otherwise it goes inline.
+    fn execute_long(
+        &mut self,
+        sql: &[u8],
+        bound: Vec<Bound>,
+        options: ExecOptions,
+        timeout: Option<Duration>,
+    ) -> Result<(Reply, Vec<ColumnDesc>), Error> {
+        let wait = self.step_wait(timeout);
+        let reply = self.round_trip(&exec::prepare(self.statement, sql, options), wait)?;
+        let reply = self.check(reply)?;
+        let prepared =
+            reply::parse_prepare(&reply, self.layout()).map_err(|error| self.protocol(error))?;
+        let encoding = self.session.encoding;
+        let mut lobs = Vec::new();
+        let mut inline = Vec::with_capacity(bound.len());
+        for (index, bound) in bound.into_iter().enumerate() {
+            let server_type = prepared.params.get(index).map(|param| param.wire_type);
+            match bound {
+                Bound::Long { text, bytes }
+                    if matches!(server_type, Some(wire::CLOB | wire::BLOB)) =>
+                {
+                    let clob = server_type == Some(wire::CLOB);
+                    let chunks = match &text {
+                        Some(text) if clob => {
+                            encode_to_server_chunks(encoding, text, exec::LOB_CHUNK)
+                                .map_err(|c| param::unencodable(c, encoding))?
+                        }
+                        _ => bytes.chunks(exec::LOB_CHUNK).map(<[u8]>::to_vec).collect(),
+                    };
+                    let param_type = if clob {
+                        ParamType::CLOB
+                    } else {
+                        ParamType::BLOB
+                    };
+                    inline.push((param_type, BindValue::Null));
+                    lobs.push((index, chunks));
+                }
+                Bound::Long { bytes, .. } if bytes.len() > exec::INLINE_LIMIT => {
+                    return Err(Error::client(format!(
+                        "Parameter {} holds {} bytes. The server takes more than {} bytes only for a CLOB or BLOB parameter.",
+                        index + 1,
+                        bytes.len(),
+                        exec::INLINE_LIMIT
+                    )));
+                }
+                bound => inline.push(bound.inline()),
+            }
+        }
+        if lobs.is_empty() {
+            let bound = inline
+                .into_iter()
+                .map(|(param_type, value)| Bound::Inline(param_type, value))
+                .collect();
+            return Ok((
+                self.execute_direct(sql, bound, options, timeout)?,
+                Vec::new(),
+            ));
+        }
+        if self.session.message_version < 10 {
+            return Err(Error::client(
+                "This server's protocol is older than DM 8.1.1, and this driver sends values past 16 KB to it only inline, up to 65280 bytes.",
+            ));
+        }
+        let types: Vec<ParamType> = inline.iter().map(|(param_type, _)| *param_type).collect();
+        let mut values: Vec<BindValue> = inline.into_iter().map(|(_, value)| value).collect();
+        let wait = self.step_wait(timeout);
+        let reply = self.round_trip(&exec::pre_exec(self.statement, &types), wait)?;
+        let reply = self.check(reply)?;
+        let described = reply::parse_prepare(&reply, self.layout())
+            .map_err(|error| self.protocol(error))?
+            .columns;
+        let described = if described.is_empty() {
+            prepared.columns
+        } else {
+            described
+        };
+        for (index, chunks) in lobs {
+            let mut lob_ctl = exec::LOB_CTL_INITIAL;
+            for chunk in chunks {
+                if self.cancel_requested() {
+                    return Err(Error {
+                        cancelled: true,
+                        ..Error::client("The statement was stopped before it ran.")
+                    });
+                }
+                let request = exec::put_data2(self.statement, index as u16, &lob_ctl, &chunk);
+                let wait = self.step_wait(timeout);
+                let reply = self.round_trip(&request, wait)?;
+                let reply = self.check(reply)?;
+                lob_ctl = exec::lob_ctl(&reply).map_err(|error| self.protocol(error))?;
+            }
+            values[index] = BindValue::Lob(lob_ctl);
+        }
+        let request = exec::execute2(self.statement, &types, &values, options)
+            .map_err(|error| self.protocol(error))?;
+        let wait = self.statement_wait(timeout);
+        Ok((self.round_trip(&request, wait)?, described))
     }
 
     fn close_cursor(&mut self) -> Result<(), Error> {
