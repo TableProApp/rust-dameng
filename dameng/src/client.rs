@@ -173,7 +173,7 @@ fn to_bind_param(value: &dyn dameng_types::ToDmValue) -> BindParam {
             precision: 0,
             scale: 0,
             direction: ParameterDirection::Input,
-            value: Some(t.format("%H:%M:%S").to_string().into_bytes()),
+            value: Some(t.format("%H:%M:%S%.f").to_string().into_bytes()),
         },
         dameng_types::DmValue::Timestamp(ts) => BindParam {
             type_name: "TIMESTAMP".to_string(),
@@ -181,7 +181,35 @@ fn to_bind_param(value: &dyn dameng_types::ToDmValue) -> BindParam {
             precision: 0,
             scale: 0,
             direction: ParameterDirection::Input,
-            value: Some(ts.format("%Y-%m-%d %H:%M:%S").to_string().into_bytes()),
+            value: Some(ts.format("%Y-%m-%d %H:%M:%S%.f").to_string().into_bytes()),
+        },
+        dameng_types::DmValue::TimeTz(time, offset) => BindParam {
+            type_name: "TIME WITH TIME ZONE".to_string(),
+            type_code: 11,
+            precision: 0,
+            scale: 0,
+            direction: ParameterDirection::Input,
+            value: Some(format!("{} {}", time.format("%H:%M:%S%.f"), offset).into_bytes()),
+        },
+        dameng_types::DmValue::TimestampTz(ts) => BindParam {
+            type_name: "DATETIME WITH TIME ZONE".to_string(),
+            type_code: 12,
+            precision: 0,
+            scale: 0,
+            direction: ParameterDirection::Input,
+            value: Some(
+                ts.format("%Y-%m-%d %H:%M:%S%.f %:z")
+                    .to_string()
+                    .into_bytes(),
+            ),
+        },
+        dameng_types::DmValue::Interval(interval) => BindParam {
+            type_name: "INTERVAL".to_string(),
+            type_code: 15,
+            precision: 0,
+            scale: 0,
+            direction: ParameterDirection::Input,
+            value: Some(interval.to_string().into_bytes()),
         },
     }
 }
@@ -346,16 +374,36 @@ impl Client {
 
         self.send_login(username, password)?;
         let login_resp = self.read_login_response()?;
-        // Save server encoding from LOGIN_RESPONSE (1=UTF-8, 2=GB18030)
         self.server_encoding = ServerEncoding::from_protocol_value(login_resp.encoding);
         // Save connection handle (session_id) for subsequent protocol messages
         self.handle = login_resp.session_id;
-        if !login_resp.username.is_empty() {
-            self.state = State::Ready;
-            Ok(())
-        } else {
-            Err(Error::AuthFailed(format!("login failed for {}", username)))
+        if login_resp.username.is_empty() {
+            return Err(Error::AuthFailed(format!("login failed for {}", username)));
         }
+        self.state = State::Ready;
+        if let Err(error) = self.detect_server_encoding() {
+            // Without the character set no statement can be encoded, so the session is unusable.
+            self.state = State::Closed;
+            self.stream = None;
+            return Err(error);
+        }
+        Ok(())
+    }
+
+    /// The LOGIN_RESPONSE byte read above is 0 for GB18030, UTF-8 and EUC-KR databases alike
+    /// (DM 8.1), so the character set comes from `UNICODE()` before any statement text is
+    /// encoded. The probe itself is ASCII and decodes the same under every set.
+    fn detect_server_encoding(&mut self) -> Result<()> {
+        let result = self.query("SELECT UNICODE()")?;
+        let flag = result
+            .rows
+            .first()
+            .ok_or_else(|| Error::ConnectionFailed("DM8 did not report its character set".into()))?
+            .get_i32(0)?;
+        self.server_encoding = ServerEncoding::from_unicode_flag(flag).ok_or_else(|| {
+            Error::ConnectionFailed(format!("DM8 reported an unknown character set ({flag})"))
+        })?;
+        Ok(())
     }
 
     /// Connect using a ConnectOptions configuration struct.
@@ -521,12 +569,11 @@ impl Client {
         if !matches!(self.state, State::Ready) {
             return Err(Error::NotConnected);
         }
+        let exec_payload = self.exec_payload(sql)?;
         let ready_frame = Frame::new(READY, 0, 0);
         self.write_all(&ready_frame.encode())?;
         self.read_message()?;
 
-        let exec = ExecMessage::new(sql, 0);
-        let exec_payload = exec.encode_payload();
         self.write_all(&build_message(EXEC, stmt_id, &exec_payload))?;
         let (frame, _) = self.read_message()?;
         if frame.response_code < 0 {
@@ -614,16 +661,24 @@ impl Client {
     fn substitute_params(sql: &str, params: &[BindParam]) -> String {
         let mut result = String::with_capacity(sql.len() + params.len() * 16);
         let mut pi = 0;
-        for b in sql.bytes() {
-            if b == b'?' && pi < params.len() {
+        for c in sql.chars() {
+            if c == '?' && pi < params.len() {
                 let lit = Self::bind_param_literal(&params[pi]);
                 result.push_str(&lit);
                 pi += 1;
             } else {
-                result.push(b as char);
+                result.push(c);
             }
         }
         result
+    }
+
+    /// Statement text in the database's character set. Built before any frame goes out, so a
+    /// statement that cannot be encoded leaves the connection untouched.
+    fn exec_payload(&self, sql: &str) -> Result<BytesMut> {
+        ExecMessage::new(sql, 0)
+            .encode_payload_in(self.server_encoding)
+            .map_err(|character| Error::Unencodable(character, self.server_encoding))
     }
 
     /// Convert a BindParam to a SQL literal string.
@@ -671,6 +726,8 @@ impl Client {
                 }
                 // DECIMAL (sent as string)
                 9 => String::from_utf8_lossy(v).to_string(),
+                // INTERVAL: already DM's literal, built from numbers only.
+                15 => String::from_utf8_lossy(v).to_string(),
                 // DATE, TIME, TIMESTAMP — quoted string
                 10 | 11 | 12 => {
                     let s = String::from_utf8_lossy(v);
@@ -703,16 +760,12 @@ impl Client {
     ) -> Result<ResultSet> {
         // No params: use OPE(91) fast path — single message, prepare + execute.
         if params.is_empty() {
+            let exec_payload = self.exec_payload(sql)?;
             let ready_frame = Frame::new(READY, 0, 0);
             self.write_all(&ready_frame.encode())?;
             self.read_message()?;
 
-            let exec = ExecMessage::new(sql, 0);
-            self.write_all(&build_message(
-                OPTIMIZED_PREPARE_EXEC,
-                0,
-                &exec.encode_payload(),
-            ))?;
+            self.write_all(&build_message(OPTIMIZED_PREPARE_EXEC, 0, &exec_payload))?;
 
             let rs = match self.read_exec_response(has_result_set) {
                 Ok(r) => r,
@@ -736,14 +789,10 @@ impl Client {
         // DM 8.1.3.62 does NOT support OPE(91) with embedded params or BIND_EXEC2
         // inline data — substitute values into SQL text and use the OPE(91) no-params path.
         let substituted = Self::substitute_params(sql, params);
+        let exec_payload = self.exec_payload(&substituted)?;
         self.write_all(&Frame::new(READY, 0, 0).encode())?;
         self.read_message()?;
-        let exec = ExecMessage::new(&substituted, 0);
-        self.write_all(&build_message(
-            OPTIMIZED_PREPARE_EXEC,
-            0,
-            &exec.encode_payload(),
-        ))?;
+        self.write_all(&build_message(OPTIMIZED_PREPARE_EXEC, 0, &exec_payload))?;
         let rs = match self.read_exec_response(has_result_set) {
             Ok(result) => result,
             Err(error) => {
@@ -1611,6 +1660,40 @@ pub fn build_message(msg_type: u8, handle: u32, payload: &[u8]) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn substitute_params_keeps_non_ascii_text_intact() {
+        let param = BindParam {
+            type_name: "VARCHAR".to_string(),
+            type_code: 3,
+            precision: 0,
+            scale: 0,
+            direction: dameng_protocol::message::bind::ParameterDirection::Input,
+            value: Some("张三".as_bytes().to_vec()),
+        };
+        let sql = Client::substitute_params("SELECT '你好', ? FROM DUAL WHERE N = '？'", &[param]);
+        assert_eq!(sql, "SELECT '你好', '张三' FROM DUAL WHERE N = '？'");
+    }
+
+    #[test]
+    fn exec_payload_uses_the_server_set() {
+        let mut client = Client::new("localhost", 5236);
+        client.server_encoding = ServerEncoding::Gb18030;
+        assert_eq!(
+            &client.exec_payload("'你好'").unwrap()[..],
+            b"'\xC4\xE3\xBA\xC3'\0"
+        );
+        client.server_encoding = ServerEncoding::EucKr;
+        let error = client.exec_payload("'😀'").unwrap_err();
+        assert!(matches!(
+            error,
+            Error::Unencodable('😀', ServerEncoding::EucKr)
+        ));
+        assert_eq!(
+            error.to_string(),
+            "the character '😀' (U+1F600) cannot be stored in this database's EUC-KR character set"
+        );
+    }
 
     #[test]
     fn test_client_new() {

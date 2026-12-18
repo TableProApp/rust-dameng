@@ -3,7 +3,6 @@
 //! This crate provides type mappings between Dameng database types
 //! and Rust native types, along with encoding/decoding utilities.
 
-
 pub mod encoding;
 pub use encoding::{decode_from_server, encode_to_server, ServerEncoding};
 
@@ -176,10 +175,234 @@ pub enum DmValue {
     Time(chrono::NaiveTime),
     /// TIMESTAMP / DATETIME value (chrono::NaiveDateTime).
     Timestamp(chrono::NaiveDateTime),
+    /// TIME WITH TIME ZONE: the wall time and the offset it was written with.
+    TimeTz(chrono::NaiveTime, chrono::FixedOffset),
+    /// DATETIME / TIMESTAMP WITH TIME ZONE: the wall time at its offset.
+    TimestampTz(chrono::DateTime<chrono::FixedOffset>),
+    /// INTERVAL of either family.
+    Interval(DmInterval),
     /// LOB_LOCATOR: DM server returns a 16-byte locator handle when CLOB/BLOB
     /// data exceeds 2048 bytes. The actual content must be fetched via LOBREAD
     /// protocol messages. This variant stores the raw 16-byte locator.
     LobLocator(LobLocator),
+}
+
+/// The field set of an INTERVAL, in DM's numbering (the high byte of its qualifier).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u32)]
+pub enum IntervalKind {
+    Year,
+    YearToMonth,
+    Month,
+    Day,
+    DayToHour,
+    DayToMinute,
+    DayToSecond,
+    Hour,
+    HourToMinute,
+    HourToSecond,
+    Minute,
+    MinuteToSecond,
+    Second,
+}
+
+impl IntervalKind {
+    fn from_code(code: u32) -> Option<Self> {
+        use IntervalKind::*;
+        Some(match code {
+            0 => Year,
+            1 => YearToMonth,
+            2 => Month,
+            3 => Day,
+            4 => DayToHour,
+            5 => DayToMinute,
+            6 => DayToSecond,
+            7 => Hour,
+            8 => HourToMinute,
+            9 => HourToSecond,
+            10 => Minute,
+            11 => MinuteToSecond,
+            12 => Second,
+            _ => return None,
+        })
+    }
+
+    fn is_year_month(self) -> bool {
+        matches!(
+            self,
+            IntervalKind::Year | IntervalKind::YearToMonth | IntervalKind::Month
+        )
+    }
+}
+
+/// An INTERVAL value as DM sends it. YEAR-MONTH intervals are 12 bytes (years, months,
+/// qualifier), DAY-TIME intervals 24 bytes (days, hours, minutes, seconds, microseconds,
+/// qualifier), each an i32. A negative interval has every field negative. The qualifier is
+/// `kind << 8 | leading precision << 4 | fractional precision`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DmInterval {
+    pub kind: IntervalKind,
+    pub leading_precision: u8,
+    pub fraction_precision: u8,
+    pub years: i32,
+    pub months: i32,
+    pub days: i32,
+    pub hours: i32,
+    pub minutes: i32,
+    pub seconds: i32,
+    pub microseconds: i32,
+}
+
+impl DmInterval {
+    pub fn decode(data: &[u8]) -> Option<Self> {
+        let field = |index: usize| -> Option<i32> {
+            let bytes = data.get(index * 4..index * 4 + 4)?;
+            Some(i32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))
+        };
+        let (qualifier, year_month) = match data.len() {
+            12 => (field(2)?, true),
+            24 => (field(5)?, false),
+            _ => return None,
+        };
+        let qualifier = u32::try_from(qualifier).ok()?;
+        let kind = IntervalKind::from_code(qualifier >> 8)?;
+        if kind.is_year_month() != year_month {
+            return None;
+        }
+        let mut interval = DmInterval {
+            kind,
+            leading_precision: ((qualifier >> 4) & 0x0F) as u8,
+            fraction_precision: (qualifier & 0x0F) as u8,
+            years: 0,
+            months: 0,
+            days: 0,
+            hours: 0,
+            minutes: 0,
+            seconds: 0,
+            microseconds: 0,
+        };
+        if year_month {
+            interval.years = field(0)?;
+            interval.months = field(1)?;
+        } else {
+            interval.days = field(0)?;
+            interval.hours = field(1)?;
+            interval.minutes = field(2)?;
+            interval.seconds = field(3)?;
+            interval.microseconds = field(4)?;
+        }
+        Some(interval)
+    }
+
+    /// The 12- or 24-byte form `decode` reads.
+    pub fn encode(&self) -> Vec<u8> {
+        let qualifier = (self.kind as u32) << 8
+            | u32::from(self.leading_precision & 0x0F) << 4
+            | u32::from(self.fraction_precision & 0x0F);
+        let fields: &[i32] = if self.kind.is_year_month() {
+            &[self.years, self.months]
+        } else {
+            &[
+                self.days,
+                self.hours,
+                self.minutes,
+                self.seconds,
+                self.microseconds,
+            ]
+        };
+        let mut out = Vec::with_capacity(24);
+        for field in fields {
+            out.extend_from_slice(&field.to_le_bytes());
+        }
+        out.extend_from_slice(&qualifier.to_le_bytes());
+        out
+    }
+
+    /// The quoted part of the literal with its sign, such as `-1 2:3:4.500000`: the text DM
+    /// casts to an INTERVAL column of this kind.
+    pub fn value_text(&self) -> String {
+        let (negative, value, _) = self.parts();
+        if negative {
+            format!("-{value}")
+        } else {
+            value
+        }
+    }
+
+    fn is_negative(&self) -> bool {
+        [
+            self.years,
+            self.months,
+            self.days,
+            self.hours,
+            self.minutes,
+            self.seconds,
+            self.microseconds,
+        ]
+        .iter()
+        .any(|value| *value < 0)
+    }
+}
+
+impl DmInterval {
+    fn parts(&self) -> (bool, String, String) {
+        use IntervalKind::*;
+        let lead = self.leading_precision;
+        let digits = u32::from(self.fraction_precision.min(6));
+        let seconds = if digits == 0 {
+            self.seconds.unsigned_abs().to_string()
+        } else {
+            let fraction = self.microseconds.unsigned_abs() / 10u32.pow(6 - digits);
+            format!(
+                "{}.{:0width$}",
+                self.seconds.unsigned_abs(),
+                fraction,
+                width = digits as usize
+            )
+        };
+        let (y, mo, d, h, mi) = (
+            self.years.unsigned_abs(),
+            self.months.unsigned_abs(),
+            self.days.unsigned_abs(),
+            self.hours.unsigned_abs(),
+            self.minutes.unsigned_abs(),
+        );
+        let (value, qualifier) = match self.kind {
+            Year => (y.to_string(), format!("YEAR({lead})")),
+            YearToMonth => (format!("{y}-{mo}"), format!("YEAR({lead}) TO MONTH")),
+            Month => (mo.to_string(), format!("MONTH({lead})")),
+            Day => (d.to_string(), format!("DAY({lead})")),
+            DayToHour => (format!("{d} {h}"), format!("DAY({lead}) TO HOUR")),
+            DayToMinute => (format!("{d} {h}:{mi}"), format!("DAY({lead}) TO MINUTE")),
+            DayToSecond => (
+                format!("{d} {h}:{mi}:{seconds}"),
+                format!("DAY({lead}) TO SECOND({digits})"),
+            ),
+            Hour => (h.to_string(), format!("HOUR({lead})")),
+            HourToMinute => (format!("{h}:{mi}"), format!("HOUR({lead}) TO MINUTE")),
+            HourToSecond => (
+                format!("{h}:{mi}:{seconds}"),
+                format!("HOUR({lead}) TO SECOND({digits})"),
+            ),
+            Minute => (mi.to_string(), format!("MINUTE({lead})")),
+            MinuteToSecond => (
+                format!("{mi}:{seconds}"),
+                format!("MINUTE({lead}) TO SECOND({digits})"),
+            ),
+            Second => (seconds, format!("SECOND({lead}, {digits})")),
+        };
+        (self.is_negative(), value, qualifier)
+    }
+}
+
+/// DM's own literal for the value, as its clients print it: `INTERVAL '1 2:3:4.500000' DAY(2)
+/// TO SECOND(6)`, with the sign before the quote. DM parses it back as the same interval.
+impl std::fmt::Display for DmInterval {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let (negative, value, qualifier) = self.parts();
+        let sign = if negative { "-" } else { "" };
+        write!(f, "INTERVAL {sign}'{value}' {qualifier}")
+    }
 }
 
 /// A LOB (Large Object) locator returned by the DM server.
@@ -779,6 +1002,12 @@ pub fn encode_value(ty: DmValueType, value: &DmValue) -> Vec<u8> {
                     .to_string()
                     .as_bytes()
                     .to_vec()
+            } else if let DmValue::TimeTz(time, offset) = value {
+                format!("{} {offset}", time.format("%H:%M:%S%.f")).into_bytes()
+            } else if let DmValue::TimestampTz(ts) = value {
+                ts.format("%Y-%m-%d %H:%M:%S%.f %:z")
+                    .to_string()
+                    .into_bytes()
             } else if let DmValue::Text(v) = value {
                 v.as_bytes().to_vec()
             } else {
@@ -787,7 +1016,9 @@ pub fn encode_value(ty: DmValueType, value: &DmValue) -> Vec<u8> {
         }
         // Generic INTERVAL (type_code=15) — send as text, server parses it.
         DmValueType::INTERVAL => {
-            if let DmValue::Text(v) = value {
+            if let DmValue::Interval(interval) = value {
+                interval.encode()
+            } else if let DmValue::Text(v) = value {
                 v.as_bytes().to_vec()
             } else {
                 vec![]
@@ -797,7 +1028,9 @@ pub fn encode_value(ty: DmValueType, value: &DmValue) -> Vec<u8> {
         // Binary layout: year(LE i32, 4) + month(LE i32, 4) + padding(4).
         // Text input: "Y-M" (e.g., "1-2" = 1 year 2 months) or just "Y".
         DmValueType::INTERVAL_YM => {
-            if let DmValue::Text(v) = value {
+            if let DmValue::Interval(interval) = value {
+                interval.encode()
+            } else if let DmValue::Text(v) = value {
                 encode_interval_ym(v)
             } else {
                 vec![0; 12]
@@ -809,7 +1042,9 @@ pub fn encode_value(ty: DmValueType, value: &DmValue) -> Vec<u8> {
         // Text input: "D HH:MI:SS.FF" (e.g., "1 2:3:4.5" = 1 day, 2h 3m 4.5s)
         //            or "HH:MI:SS.FF" (day defaults to 0).
         DmValueType::INTERVAL_DT => {
-            if let DmValue::Text(v) = value {
+            if let DmValue::Interval(interval) = value {
+                interval.encode()
+            } else if let DmValue::Text(v) = value {
                 encode_interval_dt(v)
             } else {
                 vec![0; 24]
@@ -839,28 +1074,39 @@ fn encode_interval_ym(s: &str) -> Vec<u8> {
         (1, trimmed)
     };
 
-    if let Some((y_str, m_str)) = rest.split_once('-') {
+    let kind = if let Some((y_str, m_str)) = rest.split_once('-') {
         if let Ok(y) = y_str.trim().parse::<i32>() {
             year = y;
         }
         if let Ok(m) = m_str.trim().parse::<i32>() {
             month = m;
         }
-    } else if let Ok(y) = rest.trim().parse::<i32>() {
-        year = y;
-    }
+        IntervalKind::YearToMonth
+    } else {
+        if let Ok(y) = rest.trim().parse::<i32>() {
+            year = y;
+        }
+        IntervalKind::Year
+    };
 
-    let mut buf = Vec::with_capacity(12);
-    buf.extend_from_slice(&(year * sign).to_le_bytes());
-    buf.extend_from_slice(&(month * sign).to_le_bytes());
-    buf.extend_from_slice(&[0, 0, 0, 0]);
-    buf
+    DmInterval {
+        kind,
+        leading_precision: 9,
+        fraction_precision: 6,
+        years: year * sign,
+        months: month * sign,
+        days: 0,
+        hours: 0,
+        minutes: 0,
+        seconds: 0,
+        microseconds: 0,
+    }
+    .encode()
 }
 
 /// Encode an INTERVAL DAY TO SECOND text string to DM binary format (24 bytes).
 ///
-/// Binary layout: day(LE i32, 4) + hour(LE i32, 4) + minute(LE i32, 4)
-///                  + second(LE i32, 4) + nanoseconds(LE i64, 8).
+/// Binary layout: `DmInterval::encode`, DAY(9) TO SECOND(6).
 ///
 /// Accepted text formats:
 /// - "D HH:MI:SS.FF"   (e.g., "1 2:3:4.5" = 1 day, 2h 3m 4.5s)
@@ -871,7 +1117,7 @@ fn encode_interval_dt(s: &str) -> Vec<u8> {
     let mut hour: i32 = 0;
     let mut minute: i32 = 0;
     let mut second: i32 = 0;
-    let mut nanosecond: i64 = 0;
+    let mut microsecond: i32 = 0;
 
     let trimmed = s.trim();
     let (sign, rest) = if let Some(stripped) = trimmed.strip_prefix('+') {
@@ -918,9 +1164,10 @@ fn encode_interval_dt(s: &str) -> Vec<u8> {
                 minute = m;
             }
         }
-        // Nanoseconds from fractional seconds (scale the fractional digits)
-        if let Ok(f) = frac_str.parse::<f64>() {
-            nanosecond = (f * 1_000_000_000.0) as i64;
+        // ".5" is 500000 microseconds: the digits are a fraction, padded to six.
+        let digits: String = frac_str.chars().take(6).collect();
+        if !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()) {
+            microsecond = format!("{digits:0<6}").parse().unwrap_or(0);
         }
     } else {
         let parts: Vec<&str> = rest_for_parse.split(':').collect();
@@ -944,13 +1191,19 @@ fn encode_interval_dt(s: &str) -> Vec<u8> {
         }
     }
 
-    let mut buf = Vec::with_capacity(24);
-    buf.extend_from_slice(&(day * sign).to_le_bytes());
-    buf.extend_from_slice(&(hour * sign).to_le_bytes());
-    buf.extend_from_slice(&(minute * sign).to_le_bytes());
-    buf.extend_from_slice(&(second * sign).to_le_bytes());
-    buf.extend_from_slice(&(nanosecond * sign as i64).to_le_bytes());
-    buf
+    DmInterval {
+        kind: IntervalKind::DayToSecond,
+        leading_precision: 9,
+        fraction_precision: 6,
+        years: 0,
+        months: 0,
+        days: day * sign,
+        hours: hour * sign,
+        minutes: minute * sign,
+        seconds: second * sign,
+        microseconds: microsecond * sign,
+    }
+    .encode()
 }
 
 /// Parse a raw output parameter value from the EXEC_RESPONSE frame.
@@ -1003,7 +1256,8 @@ fn dm_time_part(b: &[u8]) -> Option<(u32, u32, u32)> {
 
 /// 20-bit microsecond fraction, starting in the byte that carries the second's high bit.
 fn dm_fraction_micros(b: &[u8]) -> Option<u32> {
-    let micros = u32::from((b[0] >> 1) & 0x7F) | (u32::from(b[1]) << 7) | (u32::from(b[2] & 0x1F) << 15);
+    let micros =
+        u32::from((b[0] >> 1) & 0x7F) | (u32::from(b[1]) << 7) | (u32::from(b[2] & 0x1F) << 15);
     (micros < 1_000_000).then_some(micros * 1_000)
 }
 
@@ -1018,7 +1272,7 @@ fn dm_fraction_nanos(b: &[u8]) -> Option<u32> {
 
 /// Decode a DM temporal payload. The wire length alone identifies the type, exactly as the vendor
 /// driver dispatches it: DATE 3, TIME 5, TIME_TZ 7, DATETIME 8, DATETIME2 9, DATETIME_TZ 10,
-/// DATETIME2_TZ 11. The trailing time zone offset is validated but not yet represented.
+/// DATETIME2_TZ 11.
 fn decode_dm_temporal(data: &[u8]) -> Option<DmValue> {
     fn time_of(b: &[u8], nanos: u32) -> Option<chrono::NaiveTime> {
         let (hour, minute, second) = dm_time_part(b)?;
@@ -1029,34 +1283,35 @@ fn decode_dm_temporal(data: &[u8]) -> Option<DmValue> {
         let time = time_of(&data[3..6], nanos)?;
         Some(DmValue::Timestamp(date.and_time(time)))
     }
-    fn zone_is_valid(offset: &[u8]) -> bool {
+    // The wall time as written, and its offset in minutes east of UTC.
+    fn zone(offset: &[u8]) -> Option<chrono::FixedOffset> {
         let minutes = i32::from(i16::from_le_bytes([offset[0], offset[1]]));
-        (-12 * 60..=14 * 60).contains(&minutes)
+        if !(-12 * 60..=14 * 60).contains(&minutes) {
+            return None;
+        }
+        chrono::FixedOffset::east_opt(minutes * 60)
+    }
+    fn timestamp_tz(data: &[u8], nanos: u32, offset: chrono::FixedOffset) -> Option<DmValue> {
+        let date = dm_date_part(&data[0..3])?;
+        let time = time_of(&data[3..6], nanos)?;
+        let local = date.and_time(time);
+        chrono::TimeZone::from_local_datetime(&offset, &local)
+            .single()
+            .map(DmValue::TimestampTz)
     }
 
     match data.len() {
         3 => dm_date_part(data).map(DmValue::Date),
         5 => time_of(&data[0..3], dm_fraction_micros(&data[2..5])?).map(DmValue::Time),
         7 => {
-            if !zone_is_valid(&data[5..7]) {
-                return None;
-            }
-            time_of(&data[0..3], dm_fraction_micros(&data[2..5])?).map(DmValue::Time)
+            let offset = zone(&data[5..7])?;
+            let time = time_of(&data[0..3], dm_fraction_micros(&data[2..5])?)?;
+            Some(DmValue::TimeTz(time, offset))
         }
         8 => timestamp(data, dm_fraction_micros(&data[5..8])?),
         9 => timestamp(data, dm_fraction_nanos(&data[5..9])?),
-        10 => {
-            if !zone_is_valid(&data[8..10]) {
-                return None;
-            }
-            timestamp(data, dm_fraction_micros(&data[5..8])?)
-        }
-        11 => {
-            if !zone_is_valid(&data[9..11]) {
-                return None;
-            }
-            timestamp(data, dm_fraction_nanos(&data[5..9])?)
-        }
+        10 => timestamp_tz(data, dm_fraction_micros(&data[5..8])?, zone(&data[8..10])?),
+        11 => timestamp_tz(data, dm_fraction_nanos(&data[5..9])?, zone(&data[9..11])?),
         _ => None,
     }
 }
@@ -1065,6 +1320,17 @@ fn decode_dm_temporal(data: &[u8]) -> Option<DmValue> {
 /// undecodable payload reaches the caller as bytes rather than as mojibake.
 fn decode_temporal_text(data: &[u8]) -> Option<DmValue> {
     let text = std::str::from_utf8(data).ok()?.trim();
+    if let Ok(value) = chrono::DateTime::parse_from_str(text, "%Y-%m-%d %H:%M:%S%.f %:z") {
+        return Some(DmValue::TimestampTz(value));
+    }
+    if let Some((time, offset)) = text.rsplit_once(' ') {
+        if let (Ok(time), Ok(offset)) = (
+            chrono::NaiveTime::parse_from_str(time, "%H:%M:%S%.f"),
+            offset.parse::<chrono::FixedOffset>(),
+        ) {
+            return Some(DmValue::TimeTz(time, offset));
+        }
+    }
     for format in ["%Y-%m-%d %H:%M:%S%.f", "%Y-%m-%d %H:%M:%S"] {
         if let Ok(value) = chrono::NaiveDateTime::parse_from_str(text, format) {
             return Some(DmValue::Timestamp(value));
@@ -1395,9 +1661,21 @@ pub fn decode_value(ty: DmValueType, data: &[u8], lob_meta: Option<(i32, i16)>) 
                 ty,
                 DmValueType::INTERVAL | DmValueType::INTERVAL_YM | DmValueType::INTERVAL_DT
             ) {
+                if let Some(interval) = DmInterval::decode(data) {
+                    return Some(DmValue::Interval(interval));
+                }
+                // An interval written as text, such as "1-2" or "-1 2:3:4.5", stays text. Packed
+                // bytes read as text would be control characters, so only that alphabet passes.
                 return std::str::from_utf8(data)
                     .ok()
-                    .map(|s| DmValue::Text(s.to_string()));
+                    .map(str::trim)
+                    .filter(|text| {
+                        text.bytes().any(|b| b.is_ascii_digit())
+                            && text
+                                .bytes()
+                                .all(|b| b.is_ascii_digit() || b" :.+-".contains(&b))
+                    })
+                    .map(|text| DmValue::Text(text.to_string()));
             }
             // Decode the packed binary form first. A packed payload is frequently valid UTF-8
             // (10:30:45 packs to bytes that are all below 0x80), so attempting text first returns
@@ -1410,6 +1688,261 @@ pub fn decode_value(ty: DmValueType, data: &[u8], lob_meta: Option<(i32, i16)>) 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn hex(text: &str) -> Vec<u8> {
+        (0..text.len())
+            .step_by(2)
+            .map(|i| u8::from_str_radix(&text[i..i + 2], 16).unwrap())
+            .collect()
+    }
+
+    // Each pair is the value DM 8.1 sent and the text disql prints for it.
+    #[test]
+    fn intervals_print_as_dm_literals() {
+        let cases = [
+            (
+                DmValueType::INTERVAL_YM,
+                "010000000200000026010000",
+                "INTERVAL '1-2' YEAR(2) TO MONTH",
+            ),
+            (
+                DmValueType::INTERVAL_YM,
+                "FFFFFFFFFEFFFFFF96010000",
+                "INTERVAL -'1-2' YEAR(9) TO MONTH",
+            ),
+            (
+                DmValueType::INTERVAL_YM,
+                "030000000000000026000000",
+                "INTERVAL '3' YEAR(2)",
+            ),
+            (
+                DmValueType::INTERVAL_YM,
+                "000000000700000096020000",
+                "INTERVAL '7' MONTH(9)",
+            ),
+            (
+                DmValueType::INTERVAL_YM,
+                "000000000000000096010000",
+                "INTERVAL '0-0' YEAR(9) TO MONTH",
+            ),
+            (
+                DmValueType::INTERVAL_DT,
+                "010000000200000003000000040000000000000026060000",
+                "INTERVAL '1 2:3:4.000000' DAY(2) TO SECOND(6)",
+            ),
+            (
+                DmValueType::INTERVAL_DT,
+                "FFFFFFFFFEFFFFFFFDFFFFFFFCFFFFFFE05EF8FF96060000",
+                "INTERVAL -'1 2:3:4.500000' DAY(9) TO SECOND(6)",
+            ),
+            (
+                DmValueType::INTERVAL_DT,
+                "00000000000000000000000000000000E05EF8FF96060000",
+                "INTERVAL -'0 0:0:0.500000' DAY(9) TO SECOND(6)",
+            ),
+            (
+                DmValueType::INTERVAL_DT,
+                "030000000000000000000000000000000000000026030000",
+                "INTERVAL '3' DAY(2)",
+            ),
+            (
+                DmValueType::INTERVAL_DT,
+                "030000000400000000000000000000000000000096040000",
+                "INTERVAL '3 4' DAY(9) TO HOUR",
+            ),
+            (
+                DmValueType::INTERVAL_DT,
+                "030000000400000005000000000000000000000096050000",
+                "INTERVAL '3 4:5' DAY(9) TO MINUTE",
+            ),
+            (
+                DmValueType::INTERVAL_DT,
+                "030000000400000005000000060000000000000090060000",
+                "INTERVAL '3 4:5:6' DAY(9) TO SECOND(0)",
+            ),
+            (
+                DmValueType::INTERVAL_DT,
+                "00000000FCFFFFFF00000000000000000000000096070000",
+                "INTERVAL -'4' HOUR(9)",
+            ),
+            (
+                DmValueType::INTERVAL_DT,
+                "000000000300000004000000000000000000000096080000",
+                "INTERVAL '3:4' HOUR(9) TO MINUTE",
+            ),
+            (
+                DmValueType::INTERVAL_DT,
+                "0000000004000000050000000600000060AE0A0096090000",
+                "INTERVAL '4:5:6.700000' HOUR(9) TO SECOND(6)",
+            ),
+            (
+                DmValueType::INTERVAL_DT,
+                "0000000000000000050000000000000000000000960A0000",
+                "INTERVAL '5' MINUTE(9)",
+            ),
+            (
+                DmValueType::INTERVAL_DT,
+                "00000000000000000500000006000000C0D40100920B0000",
+                "INTERVAL '5:6.12' MINUTE(9) TO SECOND(2)",
+            ),
+            (
+                DmValueType::INTERVAL_DT,
+                "0000000000000000000000000500000090D00300960C0000",
+                "INTERVAL '5.250000' SECOND(9, 6)",
+            ),
+            (
+                DmValueType::INTERVAL_DT,
+                "0000000000000000000000000600000000000000200C0000",
+                "INTERVAL '6' SECOND(2, 0)",
+            ),
+        ];
+        for (ty, bytes, expected) in cases {
+            match decode_value(ty, &hex(bytes), None) {
+                Some(DmValue::Interval(interval)) => assert_eq!(interval.to_string(), expected),
+                other => panic!("{bytes}: {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn intervals_encode_to_the_bytes_they_came_from() {
+        for (ty, bytes) in [
+            (DmValueType::INTERVAL_YM, "FFFFFFFFFEFFFFFF96010000"),
+            (
+                DmValueType::INTERVAL_DT,
+                "FFFFFFFFFEFFFFFFFDFFFFFFFCFFFFFFE05EF8FF96060000",
+            ),
+            (
+                DmValueType::INTERVAL_DT,
+                "00000000000000000500000006000000C0D40100920B0000",
+            ),
+        ] {
+            let decoded = decode_value(ty, &hex(bytes), None).unwrap();
+            assert_eq!(encode_value(ty, &decoded), hex(bytes));
+        }
+    }
+
+    #[test]
+    fn textual_intervals_encode_in_the_wire_layout() {
+        let ym = encode_value(DmValueType::INTERVAL_YM, &DmValue::Text("-1-2".into()));
+        assert_eq!(ym, hex("FFFFFFFFFEFFFFFF96010000"));
+        let year = encode_value(DmValueType::INTERVAL_YM, &DmValue::Text("3".into()));
+        let Some(DmValue::Interval(year)) = decode_value(DmValueType::INTERVAL_YM, &year, None)
+        else {
+            panic!()
+        };
+        assert_eq!(year.to_string(), "INTERVAL '3' YEAR(9)");
+        let dt = encode_value(
+            DmValueType::INTERVAL_DT,
+            &DmValue::Text("-1 2:3:4.5".into()),
+        );
+        assert_eq!(dt, hex("FFFFFFFFFEFFFFFFFDFFFFFFFCFFFFFFE05EF8FF96060000"));
+    }
+
+    #[test]
+    fn interval_value_text_is_what_dm_casts() {
+        let DmValue::Interval(interval) = decode_value(
+            DmValueType::INTERVAL_DT,
+            &hex("FFFFFFFFFEFFFFFFFDFFFFFFFCFFFFFFE05EF8FF96060000"),
+            None,
+        )
+        .unwrap() else {
+            panic!()
+        };
+        assert_eq!(interval.value_text(), "-1 2:3:4.500000");
+    }
+
+    #[test]
+    fn textual_intervals_still_decode() {
+        let encoded = encode_value(DmValueType::INTERVAL, &DmValue::Text("1-2".into()));
+        assert_eq!(
+            decode_value(DmValueType::INTERVAL, &encoded, None),
+            Some(DmValue::Text("1-2".into()))
+        );
+        assert_eq!(
+            decode_value(DmValueType::INTERVAL_DT, b"-1 2:3:4.5", None),
+            Some(DmValue::Text("-1 2:3:4.5".into()))
+        );
+        assert_eq!(
+            decode_value(DmValueType::INTERVAL_YM, &[1, 0, 0, 0, 2], None),
+            None
+        );
+    }
+
+    #[test]
+    fn zoned_values_roundtrip_through_the_codec() {
+        for (ty, bytes) in [
+            (DmValueType::TIME_TZ, "4CC4111418B6FE"),
+            (DmValueType::DATETIME_TZ, "E887324CC441420FB6FE"),
+            (DmValueType::DATETIME2_TZ, "E887324CC40194B70EE001"),
+        ] {
+            let decoded = decode_value(ty, &hex(bytes), None).unwrap();
+            let encoded = encode_value(ty, &decoded);
+            assert_eq!(decode_value(ty, &encoded, None), Some(decoded), "{bytes}");
+        }
+    }
+
+    // TIMESTAMP(9) and DATETIME(9) WITH TIME ZONE as DM 8.1 sent them (wire codes 26 and 27).
+    #[test]
+    fn nanosecond_timestamps_decode_with_and_without_offset() {
+        let plain = decode_value(DmValueType::DATETIME2, &hex("E887324CC40194B70E"), None).unwrap();
+        let DmValue::Timestamp(value) = plain else {
+            panic!("{plain:?}")
+        };
+        assert_eq!(value.to_string(), "2024-05-06 12:34:56.123456");
+        let zoned = decode_value(
+            DmValueType::DATETIME2_TZ,
+            &hex("E887324CC40194B70EE001"),
+            None,
+        )
+        .unwrap();
+        let DmValue::TimestampTz(value) = zoned else {
+            panic!("{zoned:?}")
+        };
+        assert_eq!(value.to_string(), "2024-05-06 12:34:56.123456 +08:00");
+    }
+
+    #[test]
+    fn interval_with_a_mismatched_qualifier_is_not_decoded() {
+        // A DAY qualifier on a 12-byte YEAR-MONTH payload, and an undefined kind.
+        assert_eq!(DmInterval::decode(&hex("030000000000000026030000")), None);
+        assert_eq!(DmInterval::decode(&hex("0300000000000000260D0000")), None);
+        assert_eq!(DmInterval::decode(&hex("0300")), None);
+    }
+
+    // TIME '12:34:56.789 -05:30', TIMESTAMP '2024-05-06 12:34:56.5 -05:30' and a +08:00
+    // column value, as DM 8.1 sent them.
+    #[test]
+    fn time_zone_values_keep_their_offset() {
+        let time = decode_value(DmValueType::TIME_TZ, &hex("4CC4111418B6FE"), None).unwrap();
+        let DmValue::TimeTz(wall, offset) = time else {
+            panic!("{time:?}")
+        };
+        assert_eq!(format!("{wall} {offset}"), "12:34:56.789 -05:30");
+
+        let stamp =
+            decode_value(DmValueType::DATETIME_TZ, &hex("E887324CC441420FB6FE"), None).unwrap();
+        let DmValue::TimestampTz(value) = stamp else {
+            panic!("{stamp:?}")
+        };
+        assert_eq!(value.to_string(), "2024-05-06 12:34:56.500 -05:30");
+
+        let east =
+            decode_value(DmValueType::DATETIME_TZ, &hex("E887324CC4010000E001"), None).unwrap();
+        let DmValue::TimestampTz(value) = east else {
+            panic!("{east:?}")
+        };
+        assert_eq!(value.to_string(), "2024-05-06 12:34:56 +08:00");
+    }
+
+    #[test]
+    fn time_without_zone_is_unchanged() {
+        let time = decode_value(DmValueType::TIME, &hex("4CC4111418"), None).unwrap();
+        assert_eq!(
+            time,
+            DmValue::Time(chrono::NaiveTime::from_hms_milli_opt(12, 34, 56, 789).unwrap())
+        );
+    }
 
     #[test]
     fn test_dmvtype_from_type_code() {

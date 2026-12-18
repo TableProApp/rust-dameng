@@ -128,8 +128,9 @@ pub mod dm_type {
 
 /// DM encoding values.
 pub mod encoding {
+    pub const GB18030: u8 = 0;
     pub const UTF8: u8 = 1;
-    pub const GB18030: u8 = 2;
+    pub const EUC_KR: u8 = 2;
 }
 
 /// Language ID values.

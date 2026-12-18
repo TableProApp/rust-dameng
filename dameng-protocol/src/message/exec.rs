@@ -6,6 +6,7 @@
 //!   has_result_set, exec_type, max_rows, timeout, and UTF-16 SQL encoding.
 
 use bytes::{BufMut, BytesMut};
+use dameng_types::encoding::{encode_to_server, ServerEncoding};
 
 /// Client->Server EXEC message (type 5).
 ///
@@ -46,6 +47,19 @@ impl ExecMessage {
         buf.put_slice(self.sql.as_bytes());
         buf.put_u8(0); // null terminator
         buf
+    }
+
+    /// Encode the SQL in the database's character set, which is the set the server parses
+    /// statement text in. Fails on the first character that set cannot hold.
+    pub fn encode_payload_in(
+        &self,
+        encoding: ServerEncoding,
+    ) -> std::result::Result<BytesMut, char> {
+        let sql = encode_to_server(encoding, &self.sql)?;
+        let mut buf = BytesMut::with_capacity(sql.len() + 1);
+        buf.put_slice(&sql);
+        buf.put_u8(0);
+        Ok(buf)
     }
 }
 
@@ -433,5 +447,23 @@ mod tests {
         let payload = exec.encode_payload();
         assert_eq!(payload.len(), 25); // header only
         assert_eq!(u16::from_le_bytes([payload[23], payload[24]]), 0); // sql_length = 0
+    }
+
+    #[test]
+    fn exec_payload_is_encoded_in_the_server_set() {
+        let exec = ExecMessage::new("SELECT '你好' FROM DUAL", 0);
+        let gb = exec.encode_payload_in(ServerEncoding::Gb18030).unwrap();
+        assert_eq!(&gb[..], b"SELECT '\xC4\xE3\xBA\xC3' FROM DUAL\0");
+        let utf8 = exec.encode_payload_in(ServerEncoding::Utf8).unwrap();
+        assert_eq!(&utf8[..], "SELECT '你好' FROM DUAL\0".as_bytes());
+    }
+
+    #[test]
+    fn exec_payload_refuses_a_character_the_set_lacks() {
+        let exec = ExecMessage::new("SELECT '😀' FROM DUAL", 0);
+        assert_eq!(
+            exec.encode_payload_in(ServerEncoding::EucKr).unwrap_err(),
+            '😀'
+        );
     }
 }

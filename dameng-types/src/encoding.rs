@@ -1,87 +1,118 @@
-//! Encoding conversion between server encoding (UTF-8 / GB18030) and Rust UTF-8.
+//! Encoding conversion between the server's character set and Rust UTF-8.
 //!
-//! DM server may use different character encodings. The encoding is determined
-//! from the LOGIN_RESPONSE (type=163):
-//! - 1: UTF-8
-//! - 2: GB18030
-//!
-//! All string data sent to the server must be encoded in the server's encoding.
-//! All string data received from the server must be decoded from the server's
-//! encoding to Rust's native UTF-8.
+//! A DM database keeps text in the character set it was initialised with (`CHARSET`), and it
+//! reads statement text in that same set. `SELECT UNICODE()` reports it: 0 GB18030, 1 UTF-8,
+//! 2 EUC-KR. The LOGIN_RESPONSE byte this crate reads reports 0 on all three (DM 8.1), so a
+//! client that needs the right set asks `UNICODE()` after login.
 
-use encoding_rs::{Encoding, GB18030, UTF_8};
+use encoding_rs::{EncoderResult, Encoding, EUC_KR, GB18030, UTF_8};
 
-/// Server-side encoding determined from LOGIN_RESPONSE.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ServerEncoding {
-    /// UTF-8 encoding (encoding value = 1).
     Utf8,
-    /// GB18030 encoding (encoding value = 2).
     Gb18030,
+    EucKr,
 }
 
 impl ServerEncoding {
-    /// Create from DM protocol encoding value.
-    ///
-    /// Per DM Go driver (dm_build_425), the LOGIN_RESPONSE encoding field maps:
-    /// - 0: GB18030
-    /// - 1: UTF-8
-    /// - 2: EUC-KR
-    /// Defaults to GB18030 (matching DM Go driver behavior).
+    /// Maps DM's character set number, as `UNICODE()` and the DM Go driver number it:
+    /// 0 GB18030, 1 UTF-8, 2 EUC-KR. Anything else falls back to GB18030, DM's default.
     pub fn from_protocol_value(value: u8) -> Self {
         match value {
             1 => ServerEncoding::Utf8,
-            _ => ServerEncoding::Gb18030, // 0, 2, and default → GB18030
+            2 => ServerEncoding::EucKr,
+            _ => ServerEncoding::Gb18030,
         }
     }
-    /// Get the encoding_rs Encoding instance for this server encoding.
+
+    /// The `UNICODE()` answer, or `None` for a number DM does not define.
+    pub fn from_unicode_flag(flag: i32) -> Option<Self> {
+        match flag {
+            0 => Some(ServerEncoding::Gb18030),
+            1 => Some(ServerEncoding::Utf8),
+            2 => Some(ServerEncoding::EucKr),
+            _ => None,
+        }
+    }
+
     pub fn encoding(&self) -> &'static Encoding {
         match self {
             ServerEncoding::Utf8 => UTF_8,
             ServerEncoding::Gb18030 => GB18030,
+            ServerEncoding::EucKr => EUC_KR,
+        }
+    }
+
+    pub fn name(&self) -> &'static str {
+        match self {
+            ServerEncoding::Utf8 => "UTF-8",
+            ServerEncoding::Gb18030 => "GB18030",
+            ServerEncoding::EucKr => "EUC-KR",
         }
     }
 }
 
 /// Convert a UTF-8 string to the server's encoding.
 ///
-/// Used when sending SQL text or string parameters to the server.
-/// If the server uses UTF-8, this is a no-op that returns the input as-is.
-///
-/// # Arguments
-/// * `server_encoding` - The server's character encoding
-/// * `s` - The UTF-8 string to encode
-///
-/// # Returns
-/// Bytes in the server's encoding.
-pub fn encode_to_server(server_encoding: ServerEncoding, s: &str) -> Vec<u8> {
-    let enc = server_encoding.encoding();
-    let (result, _, had_errors) = enc.encode(s);
-    if had_errors {
-        // Fallback: should not happen for valid UTF-8 input
-        // If encoding fails, return the raw UTF-8 bytes as a last resort
-        return s.as_bytes().to_vec();
+/// Returns the first character the server's set cannot hold. UTF-8 and GB18030 cover all of
+/// Unicode; EUC-KR does not. Replacing it would store a numeric character reference in the
+/// caller's data, so the statement has to be refused instead. A few private-use characters
+/// share GB18030 bytes with a standard character (U+E843 encodes as U+9FB9 does), so text
+/// holding private-use characters must also decode back to itself.
+pub fn encode_to_server(server_encoding: ServerEncoding, s: &str) -> Result<Vec<u8>, char> {
+    if server_encoding == ServerEncoding::Utf8 {
+        return Ok(s.as_bytes().to_vec());
     }
-    result.to_vec()
+    let mut encoder = server_encoding.encoding().new_encoder();
+    let mut out = Vec::with_capacity(
+        encoder
+            .max_buffer_length_from_utf8_without_replacement(s.len())
+            .unwrap_or(s.len() * 4),
+    );
+    let mut rest = s;
+    loop {
+        let (result, read) =
+            encoder.encode_from_utf8_to_vec_without_replacement(rest, &mut out, true);
+        rest = &rest[read..];
+        match result {
+            EncoderResult::InputEmpty => return round_trips(server_encoding, s, out),
+            EncoderResult::Unmappable(character) => return Err(character),
+            EncoderResult::OutputFull => out.reserve(rest.len().max(16) * 4),
+        }
+    }
 }
 
-/// Convert bytes from the server's encoding to a UTF-8 String.
+fn round_trips(
+    server_encoding: ServerEncoding,
+    s: &str,
+    encoded: Vec<u8>,
+) -> Result<Vec<u8>, char> {
+    let private_use = |c: char| ('\u{E000}'..='\u{F8FF}').contains(&c);
+    if !s.chars().any(private_use) {
+        return Ok(encoded);
+    }
+    let decoded = decode_from_server(server_encoding, &encoded);
+    match s
+        .chars()
+        .zip(decoded.chars())
+        .find(|(sent, back)| sent != back)
+    {
+        Some((sent, _)) => Err(sent),
+        None if decoded.chars().count() == s.chars().count() => Ok(encoded),
+        None => Err(s.chars().find(|c| private_use(*c)).unwrap_or('\u{FFFD}')),
+    }
+}
+
+/// Convert bytes in the server's encoding to UTF-8. Invalid bytes become U+FFFD.
 ///
-/// Used when receiving string data from the server (column values,
-/// error messages, etc.).
-/// If the server uses UTF-8, this is a no-op.
-///
-/// # Arguments
-/// * `server_encoding` - The server's character encoding
-/// * `data` - Raw bytes from the server
-///
-/// # Returns
-/// A UTF-8 String. Invalid bytes are replaced with the Unicode
-/// replacement character (U+FFFD), matching encoding_rs behavior.
+/// A value is field content, not a stream: a leading U+FEFF is data, and bytes that look like a
+/// byte order mark must not switch the decoder to another encoding.
 pub fn decode_from_server(server_encoding: ServerEncoding, data: &[u8]) -> String {
-    let enc = server_encoding.encoding();
-    let (result, _, _) = enc.decode(data);
-    result.into_owned()
+    server_encoding
+        .encoding()
+        .decode_without_bom_handling(data)
+        .0
+        .into_owned()
 }
 
 #[cfg(test)]
@@ -89,24 +120,16 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_from_protocol_value_utf8() {
-        assert_eq!(ServerEncoding::from_protocol_value(1), ServerEncoding::Utf8);
-    }
-
-    #[test]
-    fn test_from_protocol_value_gb18030() {
+    fn protocol_value_names_all_three_sets() {
         assert_eq!(
             ServerEncoding::from_protocol_value(0),
             ServerEncoding::Gb18030
         );
+        assert_eq!(ServerEncoding::from_protocol_value(1), ServerEncoding::Utf8);
         assert_eq!(
             ServerEncoding::from_protocol_value(2),
-            ServerEncoding::Gb18030
+            ServerEncoding::EucKr
         );
-    }
-
-    #[test]
-    fn test_from_protocol_value_default() {
         assert_eq!(
             ServerEncoding::from_protocol_value(255),
             ServerEncoding::Gb18030
@@ -114,56 +137,115 @@ mod tests {
     }
 
     #[test]
-    fn test_utf8_roundtrip() {
+    fn unicode_flag_refuses_an_unknown_set() {
+        assert_eq!(
+            ServerEncoding::from_unicode_flag(0),
+            Some(ServerEncoding::Gb18030)
+        );
+        assert_eq!(
+            ServerEncoding::from_unicode_flag(1),
+            Some(ServerEncoding::Utf8)
+        );
+        assert_eq!(
+            ServerEncoding::from_unicode_flag(2),
+            Some(ServerEncoding::EucKr)
+        );
+        assert_eq!(ServerEncoding::from_unicode_flag(3), None);
+    }
+
+    #[test]
+    fn utf8_roundtrip() {
         let s = "Hello, 世界!";
-        let encoded = encode_to_server(ServerEncoding::Utf8, s);
-        let decoded = decode_from_server(ServerEncoding::Utf8, &encoded);
-        assert_eq!(decoded, s);
-    }
-
-    #[test]
-    fn test_gb18030_roundtrip() {
-        let s = "达梦数据库测试";
-        let encoded = encode_to_server(ServerEncoding::Gb18030, s);
-        let decoded = decode_from_server(ServerEncoding::Gb18030, &encoded);
-        assert_eq!(decoded, s);
-    }
-
-    #[test]
-    fn test_gb18030_ascii_passthrough() {
-        let s = "SELECT * FROM TABLE";
-        let encoded = encode_to_server(ServerEncoding::Gb18030, s);
-        // ASCII should be identical in GB18030
+        let encoded = encode_to_server(ServerEncoding::Utf8, s).unwrap();
         assert_eq!(encoded, s.as_bytes());
-        let decoded = decode_from_server(ServerEncoding::Gb18030, &encoded);
-        assert_eq!(decoded, s);
+        assert_eq!(decode_from_server(ServerEncoding::Utf8, &encoded), s);
+    }
+
+    // Bytes as DM 8.1 stores 你好 in a CHARSET=0 database (RAWTOHEX of the column).
+    #[test]
+    fn gb18030_encodes_as_the_server_stores_it() {
+        let encoded = encode_to_server(ServerEncoding::Gb18030, "你好").unwrap();
+        assert_eq!(encoded, [0xC4, 0xE3, 0xBA, 0xC3]);
+        assert_eq!(
+            decode_from_server(ServerEncoding::Gb18030, &encoded),
+            "你好"
+        );
     }
 
     #[test]
-    fn test_gb18030_chinese() {
-        // These Chinese characters should encode to multi-byte GB18030
-        let s = "中文";
-        let encoded = encode_to_server(ServerEncoding::Gb18030, s);
-        // GB18030 encoding of Chinese chars is multi-byte
-        assert!(encoded.len() > s.len().min(2));
-        let decoded = decode_from_server(ServerEncoding::Gb18030, &encoded);
-        assert_eq!(decoded, s);
+    fn gb18030_covers_characters_outside_gbk() {
+        let s = "達梦 😀 𠀀";
+        let encoded = encode_to_server(ServerEncoding::Gb18030, s).unwrap();
+        assert_eq!(decode_from_server(ServerEncoding::Gb18030, &encoded), s);
     }
 
     #[test]
-    fn test_empty_string() {
-        let encoded = encode_to_server(ServerEncoding::Gb18030, "");
-        assert!(encoded.is_empty());
-        let decoded = decode_from_server(ServerEncoding::Gb18030, &[]);
-        assert!(decoded.is_empty());
+    fn ascii_passes_through() {
+        let s = "SELECT * FROM T WHERE A = 'x'";
+        for encoding in [ServerEncoding::Gb18030, ServerEncoding::EucKr] {
+            assert_eq!(encode_to_server(encoding, s).unwrap(), s.as_bytes());
+        }
     }
 
     #[test]
-    fn test_invalid_gb18030_fallback() {
-        // Invalid bytes in GB18030 should produce replacement chars
-        let invalid_data = vec![0xFF, 0xFE, 0xFF, 0xFE];
-        let decoded = decode_from_server(ServerEncoding::Gb18030, &invalid_data);
-        // encoding_rs replaces invalid bytes with U+FFFD
-        assert!(!decoded.is_empty());
+    fn euc_kr_roundtrip() {
+        let encoded = encode_to_server(ServerEncoding::EucKr, "안녕").unwrap();
+        assert_eq!(encoded, [0xBE, 0xC8, 0xB3, 0xE7]);
+        assert_eq!(decode_from_server(ServerEncoding::EucKr, &encoded), "안녕");
+    }
+
+    #[test]
+    fn euc_kr_reports_the_first_unmappable_character() {
+        assert_eq!(
+            encode_to_server(ServerEncoding::EucKr, "안녕 😀 x"),
+            Err('😀')
+        );
+    }
+
+    #[test]
+    fn gb18030_refuses_a_private_use_character_it_would_change() {
+        assert_eq!(
+            encode_to_server(ServerEncoding::Gb18030, "a\u{E843}b"),
+            Err('\u{E843}')
+        );
+        assert!(encode_to_server(ServerEncoding::Gb18030, "\u{9FB9}").is_ok());
+        let kept = encode_to_server(ServerEncoding::Gb18030, "\u{E000}").unwrap();
+        assert_eq!(
+            decode_from_server(ServerEncoding::Gb18030, &kept),
+            "\u{E000}"
+        );
+    }
+
+    #[test]
+    fn long_input_is_encoded_whole() {
+        let s = "中".repeat(10_000);
+        let encoded = encode_to_server(ServerEncoding::Gb18030, &s).unwrap();
+        assert_eq!(encoded.len(), 20_000);
+    }
+
+    #[test]
+    fn leading_bom_bytes_are_content() {
+        assert_eq!(
+            decode_from_server(ServerEncoding::Utf8, "\u{FEFF}x".as_bytes()),
+            "\u{FEFF}x"
+        );
+        // 锘縳 in GB18030 starts with the UTF-8 byte order mark's bytes.
+        let gb = encode_to_server(ServerEncoding::Gb18030, "锘縳").unwrap();
+        assert_eq!(&gb[..3], [0xEF, 0xBB, 0xBF]);
+        assert_eq!(decode_from_server(ServerEncoding::Gb18030, &gb), "锘縳");
+    }
+
+    #[test]
+    fn empty_string() {
+        assert!(encode_to_server(ServerEncoding::Gb18030, "")
+            .unwrap()
+            .is_empty());
+        assert!(decode_from_server(ServerEncoding::Gb18030, &[]).is_empty());
+    }
+
+    #[test]
+    fn invalid_bytes_decode_to_replacement() {
+        let decoded = decode_from_server(ServerEncoding::Gb18030, &[b'a', 0x81]);
+        assert!(decoded.contains('\u{FFFD}'));
     }
 }

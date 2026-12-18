@@ -78,52 +78,42 @@ pub fn is_lob_head(data: &[u8], col_type_code: i32) -> bool {
 
 use dameng_types::{DmValue, DmValueType};
 
-/// Derive type_code from type_name string.
-/// The column header type_code field (offset 16) is unreliable on DM 8.1 — it
-/// often returns 4 (INT) for all types. type_name is the authoritative source.
-fn type_name_to_code(name: &str) -> i32 {
-    let upper = name.to_uppercase();
-    // Check timezone variants first (longer match before shorter)
-    if upper.contains("TIMESTAMP WITH TIME ZONE")
-        || upper.contains("DATETIME WITH TIME ZONE")
-        || upper.contains("DATETIME2_TZ")
-    {
-        12 // TIMESTAMP_TZ maps to TIMESTAMP (12)
-    } else if upper.contains("TIME WITH TIME ZONE") {
-        11 // TIME_TZ maps to TIME (11)
-    } else if upper.contains("INTERVAL DAY")
-        || upper.contains("INTERVAL_DS")
-        || upper.contains("NUMTODSINTERVAL")
-    {
-        15 // INTERVAL_DT
-    } else if upper.contains("INTERVAL YEAR")
-        || upper.contains("INTERVAL_YM")
-        || upper.contains("NUMTOYMINTERVAL")
-    {
-        15 // INTERVAL_YM
-    } else {
-        match upper.as_str() {
-            "BIT" | "BOOLEAN" => 1,
-            "TINYINT" => 2,
-            "VARCHAR" | "CHAR" | "BANNECHAR" | "VARCHAR2" | "NVARCHAR" | "NVARCHAR2" => 3,
-            "INT" | "INTEGER" | "NUMBER" => 4,
-            "BIGINT" | "LONG" => 5,
-            "SMALLINT" => 6,
-            "FLOAT" => 7,
-            "DOUBLE" | "DOUBLE PRECISION" => 8,
-            "DEC" | "DECIMAL" | "NUMERIC" => 9,
-            "DATE" => 10,
-            "TIME" => 11,
-            "TIMESTAMP" | "DATETIME" | "DATETIME2" => 12,
-            "BLOB" | "RAW" | "LONG RAW" => 13,
-            "CLOB" | "NCLOB" | "TEXT" => 14,
-            "INTERVAL" => 15,
-            "BINARY" | "VARBINARY" => 17,
-            "ROWID" => 18,
-            "XMLTYPE" => 14, // XML stored as CLOB-like
-            _ => 0,
-        }
-    }
+/// The value type a column descriptor's type code names.
+///
+/// The code is DM's own type number and the only reliable one: the descriptor's type name is
+/// the type as the DDL spelled it, so NCHAR, CHARACTER VARYING, LONGVARCHAR, IMAGE, BYTE or
+/// NUMBER arrive under those names. Measured on DM 8.1 for every column type it creates.
+/// An unknown code yields 0, which leaves the value undecoded rather than misread.
+fn wire_type_to_code(wire: u32) -> i32 {
+    let value_type = match wire {
+        1 => DmValueType::CHAR,
+        2 => DmValueType::VARCHAR,
+        3 => DmValueType::BIT,
+        5 => DmValueType::TINYINT,
+        6 => DmValueType::SMALLINT,
+        7 => DmValueType::INT,
+        8 => DmValueType::BIGINT,
+        9 => DmValueType::DECIMAL,
+        10 => DmValueType::REAL,
+        11 => DmValueType::DOUBLE,
+        12 => DmValueType::BLOB,
+        14 => DmValueType::DATE,
+        15 => DmValueType::TIME,
+        // DATETIME, TIMESTAMP and TIMESTAMP WITH LOCAL TIME ZONE (scale flag 0x1000).
+        16 => DmValueType::TIMESTAMP,
+        17 => DmValueType::BINARY,
+        18 => DmValueType::VARBINARY,
+        19 => DmValueType::CLOB,
+        20 => DmValueType::INTERVAL_YM,
+        21 => DmValueType::INTERVAL_DT,
+        22 => DmValueType::TIME_TZ,
+        23 => DmValueType::DATETIME_TZ,
+        // TIMESTAMP(7..9) and DATETIME(7..9) WITH TIME ZONE: nanosecond fractions.
+        26 => DmValueType::DATETIME2,
+        27 => DmValueType::DATETIME2_TZ,
+        _ => return 0,
+    };
+    value_type.type_code()
 }
 
 /// Column metadata from a query result.
@@ -622,10 +612,7 @@ fn parse_column_descriptor(
 
     Some((
         Column {
-            // The descriptor's type code disagrees with the type name on DM 8.1
-            // (VARCHAR arrives as 2, INT as 7), and the name is the one that matches
-            // the value encoding.
-            type_code: type_name_to_code(&type_name),
+            type_code: wire_type_to_code(type_code),
             name,
             type_name,
             precision,
@@ -639,6 +626,30 @@ fn parse_column_descriptor(
         },
         next,
     ))
+}
+
+/// A CLOB value carries a 13-byte head (in-row flag, LOB id, byte length) before its text, or
+/// is a locator. Only the in-row text is in the server's charset: decoding the head too turns
+/// any byte of it at or above 0x80 into U+FFFD, and the stated length then no longer matches.
+/// The head is rewritten with the decoded length so `decode_value` reads the whole text.
+fn decode_inline_clob(server_encoding: ServerEncoding, raw: &[u8]) -> Option<Vec<u8>> {
+    const HEAD: usize = 13;
+    if raw.len() >= HEAD && raw[0] == 0x01 {
+        let stated = u32_at(raw, 9) as usize;
+        let text_end = HEAD.checked_add(stated).filter(|end| *end <= raw.len())?;
+        let text = decode_from_server(server_encoding, &raw[HEAD..text_end]);
+        let length = u32::try_from(text.len()).ok()?;
+        let mut out = Vec::with_capacity(HEAD + text.len() + raw.len() - text_end);
+        out.extend_from_slice(&raw[..9]);
+        out.extend_from_slice(&length.to_le_bytes());
+        out.extend_from_slice(text.as_bytes());
+        out.extend_from_slice(&raw[text_end..]);
+        return Some(out);
+    }
+    if (raw.len() >= HEAD && raw[0] == 0x02) || raw.len() == 16 {
+        return None;
+    }
+    Some(decode_from_server(server_encoding, raw).into_bytes())
 }
 
 /// Parse inline row data, shared by the EXEC/OPE payload (after its column descriptors)
@@ -694,7 +705,9 @@ pub(crate) fn parse_inline_rows(
             let Some(Some(raw)) = values.get(index) else {
                 continue;
             };
-            let decoded = if matches!(column.type_code, 3 | 14 | 16 | 23) {
+            let decoded = if column.type_code == DmValueType::CLOB.type_code() {
+                decode_inline_clob(server_encoding, raw)
+            } else if matches!(column.type_code, 3 | 16 | 23) {
                 Some(decode_from_server(server_encoding, raw).into_bytes())
             } else if matches!(column.type_code, 9 | 20) {
                 decode_dm_decimal_to_text(raw, column.scale).map(String::into_bytes)
@@ -791,6 +804,169 @@ impl ExecResponse {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn column(wire: u32, type_name: &str) -> Column {
+        Column {
+            name: "C".to_string(),
+            type_code: wire_type_to_code(wire),
+            type_name: type_name.to_string(),
+            precision: 0,
+            scale: 0,
+            nullable: true,
+            display_size: 0,
+            table_name: String::new(),
+            schema_name: String::new(),
+            lob_tab_id: 0,
+            lob_col_id: 0,
+        }
+    }
+
+    /// One inline row in the layout `parse_inline_rows` reads: a 10-byte row head, a u16
+    /// offset per column, then each value as a u16 length and its bytes.
+    fn inline_row(values: &[&[u8]]) -> Vec<u8> {
+        let mut data = vec![0u8; 10 + 2 * values.len()];
+        for (index, value) in values.iter().enumerate() {
+            let at = u16::try_from(data.len()).unwrap();
+            data[10 + 2 * index..12 + 2 * index].copy_from_slice(&at.to_le_bytes());
+            data.extend_from_slice(&u16::try_from(value.len()).unwrap().to_le_bytes());
+            data.extend_from_slice(value);
+        }
+        data
+    }
+
+    fn hex(text: &str) -> Vec<u8> {
+        (0..text.len())
+            .step_by(2)
+            .map(|i| u8::from_str_radix(&text[i..i + 2], 16).unwrap())
+            .collect()
+    }
+
+    // Wire codes DM 8.1 sends for each column type, whatever name the DDL gave the type.
+    #[test]
+    fn wire_codes_decide_the_value_type() {
+        let cases = [
+            (1, DmValueType::CHAR),
+            (2, DmValueType::VARCHAR),
+            (3, DmValueType::BIT),
+            (5, DmValueType::TINYINT),
+            (6, DmValueType::SMALLINT),
+            (7, DmValueType::INT),
+            (8, DmValueType::BIGINT),
+            (9, DmValueType::DECIMAL),
+            (10, DmValueType::REAL),
+            (11, DmValueType::DOUBLE),
+            (12, DmValueType::BLOB),
+            (14, DmValueType::DATE),
+            (15, DmValueType::TIME),
+            (16, DmValueType::TIMESTAMP),
+            (17, DmValueType::BINARY),
+            (18, DmValueType::VARBINARY),
+            (19, DmValueType::CLOB),
+            (20, DmValueType::INTERVAL_YM),
+            (21, DmValueType::INTERVAL_DT),
+            (22, DmValueType::TIME_TZ),
+            (23, DmValueType::DATETIME_TZ),
+            (26, DmValueType::DATETIME2),
+            (27, DmValueType::DATETIME2_TZ),
+        ];
+        for (wire, expected) in cases {
+            assert_eq!(
+                wire_type_to_code(wire),
+                expected.type_code(),
+                "wire code {wire}"
+            );
+        }
+        assert_eq!(wire_type_to_code(4), 0);
+        assert_eq!(wire_type_to_code(99), 0);
+    }
+
+    // Raw values captured from DM 8.1 with CHARSET=0 for columns declared NCHAR(10),
+    // CHARACTER VARYING(20), LONGVARCHAR, NUMBER, FLOAT and REAL, each holding 你好 or a number.
+    #[test]
+    fn declared_aliases_decode_by_wire_code() {
+        let columns = [
+            column(1, "NCHAR"),
+            column(2, "CHARACTER VARYING"),
+            column(19, "LONGVARCHAR"),
+            column(9, "NUMBER"),
+            column(11, "FLOAT"),
+            column(10, "REAL"),
+            column(5, "BYTE"),
+        ];
+        let data = inline_row(&[
+            &hex("C4E3BAC3202020202020"),
+            &hex("C4E3BAC3"),
+            &hex("01520200000000000004000000C4E3BAC3"),
+            &hex("C1040F"),
+            &hex("000000000000F83F"),
+            &hex("0000C03F"),
+            &hex("FB"),
+        ]);
+        let rows = parse_inline_rows(&data, 0, &columns, ServerEncoding::Gb18030);
+        let row = &rows[0];
+        assert_eq!(
+            row.get(0, &columns),
+            Some(DmValue::Text("你好      ".to_string()))
+        );
+        assert_eq!(
+            row.get(1, &columns),
+            Some(DmValue::Text("你好".to_string()))
+        );
+        assert_eq!(
+            row.get(2, &columns),
+            Some(DmValue::Text("你好".to_string()))
+        );
+        assert!(
+            matches!(row.get(3, &columns), Some(DmValue::Decimal(d)) if d.to_string() == "3.14")
+        );
+        assert_eq!(row.get(4, &columns), Some(DmValue::Double(1.5)));
+        assert_eq!(row.get(5, &columns), Some(DmValue::Float(1.5)));
+        assert_eq!(row.get(6, &columns), Some(DmValue::TinyInt(-5)));
+    }
+
+    // A 130-byte TEXT has 0x82 in its length, which a decode of the whole value replaced
+    // with U+FFFD on every charset.
+    #[test]
+    fn inline_clob_head_survives_decoding() {
+        let mut value = hex("01460200000000000082000000");
+        value.extend(std::iter::repeat_n(b'a', 130));
+        let columns = [column(19, "TEXT")];
+        for encoding in [
+            ServerEncoding::Utf8,
+            ServerEncoding::Gb18030,
+            ServerEncoding::EucKr,
+        ] {
+            let rows = parse_inline_rows(&inline_row(&[&value]), 0, &columns, encoding);
+            assert_eq!(
+                rows[0].get(0, &columns),
+                Some(DmValue::Text("a".repeat(130))),
+                "{encoding:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn clob_locator_is_left_as_sent() {
+        let locator = hex("024E0200000000008203000004000000460000000000");
+        let columns = [column(19, "CLOB")];
+        let rows = parse_inline_rows(
+            &inline_row(&[&locator]),
+            0,
+            &columns,
+            ServerEncoding::Gb18030,
+        );
+        assert_eq!(rows[0].values[0].as_deref(), Some(&locator[..]));
+        assert!(matches!(
+            rows[0].get(0, &columns),
+            Some(DmValue::LobLocator(_))
+        ));
+    }
+
+    #[test]
+    fn inline_clob_with_a_bad_length_is_not_decoded() {
+        let value = hex("01460200000000000040000000616263");
+        assert_eq!(decode_inline_clob(ServerEncoding::Utf8, &value), None);
+    }
 
     #[test]
     fn test_row_get_i32() {

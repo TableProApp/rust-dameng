@@ -2,6 +2,8 @@
 
 use std::fmt;
 
+use dameng_types::encoding::ServerEncoding;
+
 #[derive(Debug)]
 pub enum Error {
     Protocol(dameng_protocol::Error),
@@ -31,6 +33,9 @@ pub enum Error {
     SchemaError(String),
     /// The caller interrupted a blocking read. The connection is left mid-message.
     Cancelled,
+    /// Statement text holds a character the database's character set cannot store. Nothing
+    /// was sent.
+    Unencodable(char, ServerEncoding),
 }
 
 impl fmt::Display for Error {
@@ -54,6 +59,12 @@ impl fmt::Display for Error {
             Error::Timeout(s) => write!(f, "timeout: {s}"),
             Error::SchemaError(s) => write!(f, "schema error: {s}"),
             Error::Cancelled => write!(f, "cancelled"),
+            Error::Unencodable(character, encoding) => write!(
+                f,
+                "the character '{character}' (U+{:04X}) cannot be stored in this database's {} character set",
+                u32::from(*character),
+                encoding.name()
+            ),
         }
     }
 }
