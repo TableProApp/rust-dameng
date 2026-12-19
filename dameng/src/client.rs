@@ -472,16 +472,19 @@ impl Client {
         let mut stopped = false;
         let mut outcome = self.run(sql, params, 0, timeout_seconds, &mut |columns, chunk| {
             pending.extend(chunk);
-            while pending.len() >= batch_rows {
-                let batch: Vec<Vec<Cell>> = pending.drain(..batch_rows).collect();
+            let mut start = 0;
+            let mut keep_going = true;
+            while keep_going && pending.len() - start >= batch_rows {
+                let batch = &pending[start..start + batch_rows];
                 delivered += batch.len() as u64;
                 calls += 1;
-                if !on_batch(columns, &batch) {
-                    stopped = true;
-                    return false;
-                }
+                start += batch_rows;
+                keep_going = on_batch(columns, batch);
             }
-            true
+            // One shift per page, not per batch, so a small batch size stays linear in the page.
+            pending.drain(..start);
+            stopped = !keep_going;
+            keep_going
         })?;
         if outcome.has_result_set && !stopped && (!pending.is_empty() || calls == 0) {
             delivered += pending.len() as u64;

@@ -305,7 +305,19 @@ fn dameng_wire_is_complex(wire_type: i32, scale: i32) -> bool {
     (wire_type == 12 && scale == 5) || matches!(wire_type, 117 | 119 | 121 | 122)
 }
 
+// Deeper than any type DM8 builds; a descriptor past it is malformed, and recursing on it could overflow the stack.
+const MAX_COMPLEX_DEPTH: usize = 32;
+
 fn parse_complex(reader: &mut Reader<'_>) -> Result<ComplexType> {
+    parse_complex_at(reader, 0)
+}
+
+fn parse_complex_at(reader: &mut Reader<'_>, depth: usize) -> Result<ComplexType> {
+    if depth > MAX_COMPLEX_DEPTH {
+        return Err(Error::Malformed(
+            "a type nested deeper than the driver reads".into(),
+        ));
+    }
     let wire_type = reader.i32()?;
     let named = |reader: &mut Reader<'_>| -> Result<(Vec<u8>, i32)> {
         let name = reader.bytes_u16()?.to_vec();
@@ -318,7 +330,7 @@ fn parse_complex(reader: &mut Reader<'_>) -> Result<ComplexType> {
         117 | 122 => {
             let (name, _) = named(reader)?;
             reader.skip(4)?; // size
-            parse_complex(reader)?;
+            parse_complex_at(reader, depth + 1)?;
             name
         }
         119 => {
@@ -328,7 +340,7 @@ fn parse_complex(reader: &mut Reader<'_>) -> Result<ComplexType> {
                 match reader.u16()? {
                     1 | 2 => {
                         reader.skip(4)?;
-                        parse_complex(reader)?;
+                        parse_complex_at(reader, depth + 1)?;
                     }
                     3 => {
                         return Err(Error::Malformed(
@@ -339,7 +351,7 @@ fn parse_complex(reader: &mut Reader<'_>) -> Result<ComplexType> {
                 }
             } else {
                 for _ in 0..reader.u16()? {
-                    parse_complex(reader)?;
+                    parse_complex_at(reader, depth + 1)?;
                 }
             }
             name
@@ -347,7 +359,7 @@ fn parse_complex(reader: &mut Reader<'_>) -> Result<ComplexType> {
         121 => {
             let (name, _) = named(reader)?;
             for _ in 0..reader.u16()? {
-                parse_complex(reader)?;
+                parse_complex_at(reader, depth + 1)?;
             }
             name
         }
@@ -409,6 +421,20 @@ pub fn error_message(body: &[u8]) -> Vec<u8> {
 mod tests {
     use super::*;
     use crate::frame::Header;
+
+    #[test]
+    fn a_type_nested_past_the_limit_is_malformed() {
+        let mut nested = Vec::new();
+        for _ in 0..=MAX_COMPLEX_DEPTH + 1 {
+            nested.extend_from_slice(&117i32.to_le_bytes());
+            nested.extend_from_slice(&0u16.to_le_bytes());
+            nested.extend_from_slice(&[0; 8]);
+            nested.extend_from_slice(&0i32.to_le_bytes());
+            nested.extend_from_slice(&[0; 8]);
+        }
+        let error = parse_complex(&mut Reader::new(&nested)).unwrap_err();
+        assert!(matches!(error, Error::Malformed(_)), "{error:?}");
+    }
 
     fn hex(text: &str) -> Vec<u8> {
         (0..text.len())
