@@ -33,6 +33,8 @@ const TIMEOUT_GRACE: Duration = Duration::from_secs(10);
 const STEP_LIMIT: Duration = Duration::from_secs(60);
 const SIDE_SESSION_LIMIT: Duration = Duration::from_secs(10);
 const CLOSE_LIMIT: Duration = Duration::from_secs(2);
+// A LOB is read whole into memory, so a larger one is refused rather than allocated.
+const LOB_LIMIT: usize = 64 * 1024 * 1024;
 const ZONE_MINUTES: std::ops::RangeInclusive<i16> = -779..=840;
 
 type RowSink<'a> = dyn FnMut(&[Column], Vec<Vec<Cell>>) -> bool + 'a;
@@ -181,20 +183,45 @@ fn connect_tcp(host: &str, port: u16, deadline: Instant) -> Result<TcpStream, Er
     }))
 }
 
+fn login_time_left(deadline: Instant) -> Result<Duration, Error> {
+    let left = deadline.saturating_duration_since(Instant::now());
+    if left.is_zero() {
+        Err(Error::lost(
+            "The server did not answer within the connect timeout.",
+        ))
+    } else {
+        Ok(left)
+    }
+}
+
 /// One request and its reply within `deadline`, for the login exchange.
-fn exchange(io: &mut Io, request: &Request, deadline: Instant) -> Result<Reply, Error> {
+fn exchange(
+    io: &mut Io,
+    socket: &TcpStream,
+    request: &Request,
+    deadline: Instant,
+) -> Result<Reply, Error> {
+    let left = login_time_left(deadline).inspect_err(|_| io.kill())?;
+    socket
+        .set_write_timeout(Some(left))
+        .map_err(|error| Error::client(format!("Setting the write timeout failed: {error}")))?;
     io.send(request)?;
     loop {
-        if let Some(reply) = io.poll(TICK)? {
+        let left = login_time_left(deadline).inspect_err(|_| io.kill())?;
+        if let Some(reply) = io.poll(left.min(TICK))? {
             return Ok(reply);
         }
-        if Instant::now() >= deadline {
-            io.kill();
-            return Err(Error::lost(
-                "The server did not answer within the connect timeout.",
-            ));
-        }
     }
+}
+
+// The error names the charset only, so no character of the password reaches a log.
+fn encode_password(password: &str, encoding: ServerEncoding) -> Result<Vec<u8>, Error> {
+    encode_to_server(encoding, password).map_err(|_| {
+        Error::client(format!(
+            "The password has a character this database's {} character set cannot hold.",
+            encoding.name()
+        ))
+    })
 }
 
 fn protocol(io: &mut Io, error: dameng_protocol::Error) -> Error {
@@ -228,10 +255,11 @@ fn negotiate_tls(
             .ok_or_else(|| Error::client("The server uses TLS, and no TLS layer was supplied."))
     };
     let bound_handshake = |stream: &TcpStream| {
-        let remaining = deadline.saturating_duration_since(Instant::now()).max(TICK);
+        let left = login_time_left(deadline)?;
         stream
-            .set_read_timeout(Some(remaining))
-            .map_err(|error| Error::client(format!("Setting the read timeout failed: {error}")))
+            .set_read_timeout(Some(left))
+            .and_then(|()| stream.set_write_timeout(Some(left)))
+            .map_err(|error| Error::client(format!("Setting the socket timeouts failed: {error}")))
     };
     match server {
         ServerTls::None if mode.needs_encrypted_session() => Err(Error::tls(
@@ -284,9 +312,10 @@ impl Client {
         let deadline = Instant::now() + options.connect_timeout;
         let stream = connect_tcp(&options.host, options.port, deadline)?;
         let _ = stream.set_nodelay(true);
-        stream
-            .set_write_timeout(Some(WRITE_TIMEOUT))
-            .map_err(|error| Error::client(format!("Setting the write timeout failed: {error}")))?;
+        // Reaches the socket's timeouts after TLS takes `stream` over.
+        let socket = stream
+            .try_clone()
+            .map_err(|error| Error::client(format!("Cannot use the socket: {error}")))?;
 
         let mut random = [0u8; 64];
         getrandom::fill(&mut random)
@@ -300,6 +329,7 @@ impl Client {
         let mut io = Io::new(Box::new(plain));
         let reply = exchange(
             &mut io,
+            &socket,
             &startup::request(&key_exchange.public_key()),
             deadline,
         )?;
@@ -325,11 +355,9 @@ impl Client {
         let transport = negotiate_tls(&options, startup.tls, stream, deadline)?;
         let mut io = Io::new(transport);
 
-        let encode = |text: &str| {
-            encode_to_server(encoding, text).map_err(|c| param::unencodable(c, encoding))
-        };
-        let mut user = encode(&options.user)?;
-        let mut password = encode(&options.password)?;
+        let mut user = encode_to_server(encoding, &options.user)
+            .map_err(|c| param::unencodable(c, encoding))?;
+        let mut password = encode_password(&options.password, encoding)?;
         if let Some(server_key) = startup.login_encryption_key() {
             let key = key_exchange.session_key(server_key).ok_or_else(|| {
                 io.kill();
@@ -348,18 +376,21 @@ impl Client {
             os_name: std::env::consts::OS.as_bytes(),
             host_name: b"",
         });
-        let reply = exchange(&mut io, &login_request, deadline)?;
+        let reply = exchange(&mut io, &socket, &login_request, deadline)?;
         if reply.code() < 0 {
             io.kill();
             return Err(server_error(&reply, encoding, options.language));
         }
         let login = login::parse_reply(&reply).map_err(|error| protocol(&mut io, error))?;
 
-        let reply = exchange(&mut io, &exec::allocate_statement(), deadline)?;
+        let reply = exchange(&mut io, &socket, &exec::allocate_statement(), deadline)?;
         if reply.code() < 0 {
             io.kill();
             return Err(server_error(&reply, encoding, options.language));
         }
+        socket
+            .set_write_timeout(Some(WRITE_TIMEOUT))
+            .map_err(|error| Error::client(format!("Setting the write timeout failed: {error}")))?;
         let statement = reply.header.handle();
         let base_column_names = reply.header.u8(20) == 1;
         Ok(Client {
@@ -414,10 +445,6 @@ impl Client {
             rows.extend(chunk);
             true
         })?;
-        if row_cap > 0 && rows.len() > row_cap {
-            rows.truncate(row_cap);
-            outcome.truncated = true;
-        }
         if outcome.has_result_set {
             outcome.rows_affected = rows.len() as u64;
         }
@@ -757,14 +784,21 @@ impl Client {
         let mut finished = parsed
             .row_total()
             .is_some_and(|total| parsed.rows.len() as i64 >= total);
-        let result = self.drain(parsed, &columns, max_rows, timeout, &mut finished, sink);
+        let mut result = self.drain(parsed, &columns, row_cap, timeout, &mut finished, sink);
         if !finished && self.is_open() {
             let closed = self.close_cursor();
             if let (Ok(_), Err(error)) = (&result, closed) {
                 return Err(error);
             }
         }
-        result.map(|()| outcome)
+        // A cleanup that cost the connection has to show on the error the caller gets.
+        if let Err(error) = &mut result {
+            error.connection_lost |= !self.is_open();
+        }
+        result.map(|truncated| Outcome {
+            truncated,
+            ..outcome
+        })
     }
 
     fn execute_direct(
@@ -778,6 +812,7 @@ impl Client {
             bound.into_iter().map(Bound::inline).unzip();
         let request = exec::exec_direct(self.statement, sql, &types, &values, options)
             .map_err(|error| self.protocol(error))?;
+        self.refuse_if_cancelled()?;
         let wait = self.statement_wait(timeout);
         self.round_trip(&request, wait)
     }
@@ -824,6 +859,14 @@ impl Client {
                             encode_to_server_chunks(encoding, text, exec::LOB_CHUNK)
                                 .map_err(|c| param::unencodable(c, encoding))?
                         }
+                        None if clob => param::clob_chunks(&bytes, encoding, exec::LOB_CHUNK)
+                            .ok_or_else(|| {
+                                Error::client(format!(
+                                    "Parameter {} is a CLOB, and its bytes are not {} text.",
+                                    index + 1,
+                                    encoding.name()
+                                ))
+                            })?,
                         _ => bytes.chunks(exec::LOB_CHUNK).map(<[u8]>::to_vec).collect(),
                     };
                     let param_type = if clob {
@@ -892,6 +935,7 @@ impl Client {
         }
         let request = exec::execute2(self.statement, &types, &values, options)
             .map_err(|error| self.protocol(error))?;
+        self.refuse_if_cancelled()?;
         let wait = self.statement_wait(timeout);
         Ok((self.round_trip(&request, wait)?, described))
     }
@@ -904,16 +948,16 @@ impl Client {
 
     /// Hands the first reply's rows and every FETCHed batch to `sink` until the cursor ends, the
     /// row limit is reached or `sink` declines more. `finished` tells the caller whether the
-    /// server's cursor is still open.
+    /// server's cursor is still open; the result, whether rows past `row_cap` were dropped.
     fn drain(
         &mut self,
         first: ExecReply,
         columns: &[Column],
-        max_rows: i64,
+        row_cap: usize,
         timeout: Option<Duration>,
         finished: &mut bool,
         sink: &mut RowSink<'_>,
-    ) -> Result<(), Error> {
+    ) -> Result<bool, Error> {
         if let Some(desc) = first.columns.iter().find(|desc| desc.complex.is_some()) {
             return Err(Error::client(format!(
                 "Column {} has the object type {}, which this driver cannot read. Select the object's attributes instead.",
@@ -924,42 +968,42 @@ impl Client {
         let mut total = first.row_total();
         let mut held = first.rows.len() as i64;
         let descs = first.columns;
-        let rows = self.decode_rows(&descs, first.rows, timeout)?;
+        let (rows, mut truncated) = cap_rows(first.rows, held, row_cap);
+        let rows = self.decode_rows(&descs, rows, timeout)?;
         if !sink(columns, rows) {
-            return Ok(());
+            return Ok(truncated);
         }
         loop {
-            if *finished || held >= max_rows {
-                return Ok(());
+            if *finished || truncated {
+                return Ok(truncated);
             }
             if self.cancel_requested() {
-                return Err(Error {
-                    cancelled: true,
-                    ..Error::client("The statement was stopped.")
-                });
+                return Err(Error::cancelled("The statement was stopped."));
             }
             let request = fetch::request(self.statement, held, self.session.buffer_prefetch_kb);
             let wait = self.statement_wait(timeout);
             let reply = self.round_trip(&request, wait)?;
             if reply.code() == error::PAST_LAST_ROW {
                 *finished = true;
-                return Ok(());
+                return Ok(truncated);
             }
             let reply = self.check(reply)?;
             let batch = fetch::parse(&reply, descs.len(), self.layout())
                 .map_err(|error| self.protocol(error))?;
             if batch.rows.is_empty() {
                 *finished = true;
-                return Ok(());
+                return Ok(truncated);
             }
             held += batch.rows.len() as i64;
             if batch.total.is_some() {
                 total = batch.total;
             }
             *finished = total.is_some_and(|total| held >= total);
-            let rows = self.decode_rows(&descs, batch.rows, timeout)?;
+            let (rows, cut) = cap_rows(batch.rows, held, row_cap);
+            truncated = cut;
+            let rows = self.decode_rows(&descs, rows, timeout)?;
             if !sink(columns, rows) {
-                return Ok(());
+                return Ok(truncated);
             }
         }
     }
@@ -1005,9 +1049,13 @@ impl Client {
         let data = if head.in_row() {
             lob::in_row_data(&raw, &head).to_vec()
         } else {
+            check_lob_size(head.byte_length as usize)?;
             let mut out = Vec::with_capacity(head.byte_length as usize);
             let mut cursor = LobCursor::start(&head);
             loop {
+                if self.cancel_requested() {
+                    return Err(Error::cancelled("The statement was stopped."));
+                }
                 let request = lob::read_request(&LobReadRequest {
                     handle: self.statement,
                     head: &head,
@@ -1038,6 +1086,7 @@ impl Client {
                     chunk.data.len() as i64
                 };
                 let empty = chunk.data.is_empty();
+                check_lob_size(out.len().saturating_add(chunk.data.len()))?;
                 out.extend_from_slice(&chunk.data);
                 if chunk.over || empty {
                     break;
@@ -1050,6 +1099,30 @@ impl Client {
         } else {
             Cell::Bytes(data)
         })
+    }
+}
+
+// Rows past the cap only show that more exist, so they are dropped before their LOBs are read.
+fn cap_rows(mut rows: Vec<reply::Row>, held: i64, row_cap: usize) -> (Vec<reply::Row>, bool) {
+    let over = held.saturating_sub(i64::try_from(row_cap).unwrap_or(i64::MAX));
+    if row_cap == 0 || over <= 0 {
+        return (rows, false);
+    }
+    rows.truncate(
+        rows.len()
+            .saturating_sub(usize::try_from(over).unwrap_or(usize::MAX)),
+    );
+    (rows, true)
+}
+
+fn check_lob_size(bytes: usize) -> Result<(), Error> {
+    if bytes > LOB_LIMIT {
+        Err(Error::client(format!(
+            "A LOB holds more than {} MiB, the most this driver reads into memory.",
+            LOB_LIMIT >> 20
+        )))
+    } else {
+        Ok(())
     }
 }
 
@@ -1112,5 +1185,360 @@ mod tests {
         assert!(cancelled.cancelled && !cancelled.connection_lost);
         let timed_out = Error::server(error::TIMED_OUT, "");
         assert!(timed_out.timed_out && !timed_out.cancelled);
+    }
+
+    use dameng_protocol::cmd;
+    use dameng_protocol::reply::UNFINISHED;
+    use std::collections::VecDeque;
+    use std::io::{self, Read, Write};
+    use std::net::TcpListener;
+    use std::sync::Mutex;
+
+    // Writing the `cancel_on` command sets the cancel flag, as a cancel during that request would.
+    struct Server {
+        replies: VecDeque<Vec<u8>>,
+        sent: Arc<Mutex<Vec<u16>>>,
+        cancel_on: Option<(u16, Arc<AtomicBool>)>,
+    }
+
+    impl Read for Server {
+        fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+            let Some(reply) = self.replies.pop_front() else {
+                return Ok(0);
+            };
+            out[..reply.len()].copy_from_slice(&reply);
+            Ok(reply.len())
+        }
+    }
+
+    impl Write for Server {
+        fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+            let command = u16::from_le_bytes([data[4], data[5]]);
+            self.sent.lock().unwrap().push(command);
+            if let Some((on, cancel)) = &self.cancel_on {
+                if *on == command {
+                    cancel.store(true, Ordering::SeqCst);
+                }
+            }
+            Ok(data.len())
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl Transport for Server {
+        fn set_read_timeout(&self, _: Option<Duration>) -> io::Result<()> {
+            Ok(())
+        }
+        fn shutdown(&self) {}
+    }
+
+    fn scripted(replies: Vec<Vec<u8>>, cancel_on: Option<u16>) -> (Client, Arc<Mutex<Vec<u16>>>) {
+        let cancel = Arc::new(AtomicBool::new(false));
+        let sent = Arc::new(Mutex::new(Vec::new()));
+        let server = Server {
+            replies: replies.into(),
+            sent: Arc::clone(&sent),
+            cancel_on: cancel_on.map(|command| (command, Arc::clone(&cancel))),
+        };
+        let client = Client {
+            io: Io::new(Box::new(server)),
+            options: Arc::new(ConnectOptions {
+                host: "localhost".into(),
+                port: 5236,
+                user: "SYSDBA".into(),
+                password: String::new(),
+                connect_timeout: Duration::from_secs(1),
+                language: MessageLanguage::English,
+                session_time_zone_minutes: 0,
+                tls_mode: TlsMode::Disabled,
+                tls: None,
+                app_name: String::new(),
+            }),
+            session: Session {
+                encoding: ServerEncoding::Utf8,
+                message_version: 10,
+                new_lob: true,
+                long_lob: false,
+                db_time_zone: 0,
+                session_time_zone: 0,
+                buffer_prefetch_kb: 0,
+                session_id: 1,
+                base_column_names: false,
+            },
+            statement: 1,
+            autocommit: true,
+            cancel,
+            side_cancel_refused: true,
+        };
+        (client, sent)
+    }
+
+    fn column(wire_type: i32) -> Vec<u8> {
+        let lob = cell::is_lob(wire_type);
+        let mut out = Vec::new();
+        out.extend(wire_type.to_le_bytes());
+        out.extend(0i32.to_le_bytes());
+        out.extend(0i32.to_le_bytes());
+        out.extend(1i32.to_le_bytes());
+        out.extend(if lob { 2i16 } else { 0i16 }.to_le_bytes());
+        out.extend([0; 6]);
+        out.extend(1u16.to_le_bytes());
+        out.extend([0; 6]);
+        out.push(b'V');
+        if lob {
+            out.extend(1234i32.to_le_bytes());
+            out.extend(1i16.to_le_bytes());
+        }
+        out
+    }
+
+    fn row(value: &[u8]) -> Vec<u8> {
+        let mut out = vec![0u8; 2 + 12 + 2];
+        out.extend((value.len() as u16).to_le_bytes());
+        out.extend(value);
+        out
+    }
+
+    fn lob_head(storage: u8, length: u32, data: &[u8]) -> Vec<u8> {
+        let mut raw = vec![storage];
+        raw.extend(747i64.to_le_bytes());
+        raw.extend(length.to_le_bytes());
+        raw.extend([0; 8]);
+        raw.extend(1234i32.to_le_bytes());
+        raw.extend(1u16.to_le_bytes());
+        raw.extend([0; 12 + 8]);
+        raw.extend(data);
+        raw
+    }
+
+    fn query_reply(wire_type: i32, update_count: i64, rows: &[Vec<u8>]) -> Vec<u8> {
+        let mut body = column(wire_type);
+        rows.iter().for_each(|value| body.extend(row(value)));
+        Request::new(cmd::EXEC_DIRECT, 1)
+            .i16(20, reply::sql_type::SELECT)
+            .i16(22, 1)
+            .i64(24, update_count)
+            .i32(35, rows.len() as i32)
+            .body(body)
+            .encode()
+    }
+
+    fn fetch_reply(rows: &[Vec<u8>]) -> Vec<u8> {
+        let body = rows.iter().flat_map(|value| row(value)).collect();
+        Request::new(cmd::FETCH, 1)
+            .i64(20, UNFINISHED)
+            .i32(28, rows.len() as i32)
+            .body(body)
+            .encode()
+    }
+
+    fn prepare_reply(param_type: i32) -> Vec<u8> {
+        let mut body = Vec::new();
+        body.extend(param_type.to_le_bytes());
+        body.extend([0; 28]);
+        Request::new(cmd::PREPARE, 1)
+            .i16(20, reply::sql_type::INSERT)
+            .u16(22, 1)
+            .body(body)
+            .encode()
+    }
+
+    fn ok_reply(command: u16) -> Vec<u8> {
+        Request::new(command, 1).encode()
+    }
+
+    fn sent(log: &Arc<Mutex<Vec<u16>>>) -> Vec<u16> {
+        log.lock().unwrap().clone()
+    }
+
+    #[test]
+    fn a_cancel_during_prepare_stops_the_statement_before_it_runs() {
+        let (mut client, log) = scripted(vec![prepare_reply(wire::VARCHAR)], Some(cmd::PREPARE));
+        let error = client
+            .execute("INSERT INTO T VALUES (?)", &[Param::Text("x".into())], 0, 0)
+            .unwrap_err();
+        assert!(error.cancelled && !error.connection_lost);
+        assert_eq!(sent(&log), vec![cmd::PREPARE]);
+        assert!(client.is_open());
+    }
+
+    #[test]
+    fn a_cancel_during_the_last_lob_chunk_stops_the_statement_before_it_runs() {
+        let replies = vec![
+            prepare_reply(wire::BLOB),
+            ok_reply(cmd::PRE_EXEC),
+            Request::new(cmd::PUT_DATA2, 1).body(vec![0; 21]).encode(),
+        ];
+        let (mut client, log) = scripted(replies, Some(cmd::PUT_DATA2));
+        let error = client
+            .execute(
+                "INSERT INTO T VALUES (?)",
+                &[Param::Bytes(vec![1; 20000])],
+                0,
+                0,
+            )
+            .unwrap_err();
+        assert!(error.cancelled && !error.connection_lost);
+        assert_eq!(
+            sent(&log),
+            vec![cmd::PREPARE, cmd::PRE_EXEC, cmd::PUT_DATA2]
+        );
+    }
+
+    #[test]
+    fn bytes_that_are_not_server_text_are_refused_for_a_clob() {
+        let (mut client, log) = scripted(vec![prepare_reply(wire::CLOB)], None);
+        let error = client
+            .execute(
+                "INSERT INTO T VALUES (?)",
+                &[Param::Bytes(vec![0xFF; 20000])],
+                0,
+                0,
+            )
+            .unwrap_err();
+        assert!(error.message.contains("CLOB") && !error.connection_lost);
+        assert_eq!(sent(&log), vec![cmd::PREPARE]);
+    }
+
+    #[test]
+    fn the_row_past_the_cap_is_not_decoded() {
+        let rows = [lob_head(1, 2, b"ab"), lob_head(2, 10, b"")];
+        let replies = vec![
+            query_reply(wire::BLOB, UNFINISHED, &rows),
+            ok_reply(cmd::STMT_CLOSE),
+        ];
+        let (mut client, log) = scripted(replies, None);
+        let outcome = client.execute("SELECT V FROM T", &[], 1, 0).unwrap();
+        assert_eq!(outcome.rows, vec![vec![Cell::Bytes(b"ab".to_vec())]]);
+        assert!(outcome.truncated);
+        assert_eq!(outcome.rows_affected, 1);
+        assert_eq!(sent(&log), vec![cmd::EXEC_DIRECT, cmd::STMT_CLOSE]);
+    }
+
+    #[test]
+    fn a_fetched_row_past_the_cap_marks_the_outcome_truncated() {
+        let int = |value: i32| value.to_le_bytes().to_vec();
+        let replies = vec![
+            query_reply(wire::INT, UNFINISHED, &[int(1)]),
+            fetch_reply(&[int(2), int(3)]),
+            ok_reply(cmd::STMT_CLOSE),
+        ];
+        let (mut client, log) = scripted(replies, None);
+        let outcome = client.execute("SELECT V FROM T", &[], 2, 0).unwrap();
+        assert_eq!(outcome.rows.len(), 2);
+        assert!(outcome.truncated);
+        assert_eq!(
+            sent(&log),
+            vec![cmd::EXEC_DIRECT, cmd::FETCH, cmd::STMT_CLOSE]
+        );
+
+        let replies = vec![
+            query_reply(wire::INT, UNFINISHED, &[int(1)]),
+            fetch_reply(&[int(2)]),
+            Request::new(cmd::FETCH, 1)
+                .i32(10, error::PAST_LAST_ROW)
+                .encode(),
+        ];
+        let (mut client, _) = scripted(replies, None);
+        let outcome = client.execute("SELECT V FROM T", &[], 2, 0).unwrap();
+        assert_eq!(outcome.rows.len(), 2);
+        assert!(!outcome.truncated);
+    }
+
+    #[test]
+    fn a_cancel_between_lob_chunks_stops_the_read_and_closes_the_cursor() {
+        let mut chunk = vec![0u8];
+        chunk.extend(3u32.to_le_bytes());
+        chunk.extend([0; 2 + 4 + 4]);
+        chunk.extend(b"abc");
+        let replies = vec![
+            query_reply(wire::BLOB, UNFINISHED, &[lob_head(2, 10, b"")]),
+            Request::new(cmd::GET_LOB_DATA, 1).body(chunk).encode(),
+            ok_reply(cmd::STMT_CLOSE),
+        ];
+        let (mut client, log) = scripted(replies, Some(cmd::GET_LOB_DATA));
+        let error = client.execute("SELECT V FROM T", &[], 0, 0).unwrap_err();
+        assert!(error.cancelled && !error.connection_lost);
+        assert!(client.is_open());
+        assert_eq!(
+            sent(&log),
+            vec![cmd::EXEC_DIRECT, cmd::GET_LOB_DATA, cmd::STMT_CLOSE]
+        );
+    }
+
+    #[test]
+    fn a_lob_past_the_limit_is_refused_before_it_is_read() {
+        let replies = vec![query_reply(wire::BLOB, 1, &[lob_head(2, u32::MAX, b"")])];
+        let (mut client, log) = scripted(replies, None);
+        let error = client.execute("SELECT V FROM T", &[], 0, 0).unwrap_err();
+        assert!(!error.connection_lost && client.is_open());
+        assert_eq!(sent(&log), vec![cmd::EXEC_DIRECT]);
+        assert!(check_lob_size(LOB_LIMIT).is_ok());
+        assert!(check_lob_size(LOB_LIMIT + 1).is_err());
+    }
+
+    #[test]
+    fn a_cleanup_that_loses_the_connection_marks_the_error() {
+        let replies = vec![query_reply(
+            wire::INT,
+            UNFINISHED,
+            &[1i32.to_le_bytes().to_vec()],
+        )];
+        let (mut client, log) = scripted(replies, Some(cmd::EXEC_DIRECT));
+        let error = client.execute("SELECT V FROM T", &[], 0, 0).unwrap_err();
+        assert!(error.cancelled && error.connection_lost);
+        assert!(!client.is_open());
+        assert_eq!(sent(&log), vec![cmd::EXEC_DIRECT, cmd::STMT_CLOSE]);
+    }
+
+    #[test]
+    fn password_errors_name_the_charset_and_not_the_character() {
+        let error = encode_password("secret😀", ServerEncoding::EucKr).unwrap_err();
+        assert!(error.message.contains("EUC-KR"));
+        assert!(!error.message.contains('😀') && !error.message.contains("1F600"));
+        assert!(encode_password("secret", ServerEncoding::EucKr).is_ok());
+    }
+
+    fn socket_pair() -> (TcpStream, TcpStream) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let socket = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (peer, _) = listener.accept().unwrap();
+        peer.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        (socket, peer)
+    }
+
+    #[test]
+    fn a_spent_connect_budget_sends_nothing_more() {
+        let (socket, mut peer) = socket_pair();
+        let mut io = Io::new(Box::new(socket.try_clone().unwrap()));
+        let error = exchange(
+            &mut io,
+            &socket,
+            &exec::allocate_statement(),
+            Instant::now(),
+        )
+        .unwrap_err();
+        assert!(error.connection_lost && io.is_lost());
+        assert_eq!(peer.read(&mut [0u8; 64]).unwrap(), 0);
+    }
+
+    #[test]
+    fn a_short_connect_budget_bounds_the_socket_timeouts() {
+        let (socket, mut peer) = socket_pair();
+        peer.write_all(&ok_reply(cmd::STMT_ALLOCATE)).unwrap();
+        let mut io = Io::new(Box::new(socket.try_clone().unwrap()));
+        let budget = Duration::from_millis(50);
+        let deadline = Instant::now() + budget;
+        exchange(&mut io, &socket, &exec::allocate_statement(), deadline).unwrap();
+        assert!(socket.read_timeout().unwrap().is_some_and(|t| t <= budget));
+        assert!(socket.write_timeout().unwrap().is_some_and(|t| t <= budget));
+        let mut header = [0u8; 64];
+        peer.read_exact(&mut header).unwrap();
+        assert_eq!(
+            u16::from_le_bytes([header[4], header[5]]),
+            cmd::STMT_ALLOCATE
+        );
     }
 }

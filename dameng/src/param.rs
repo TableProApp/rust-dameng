@@ -5,7 +5,7 @@
 use crate::error::Error;
 use chrono::{NaiveDate, NaiveDateTime, NaiveTime};
 use dameng_protocol::exec::{BindValue, ParamType};
-use dameng_types::{encode_to_server, temporal, wire, ServerEncoding};
+use dameng_types::{encode_to_server, encode_to_server_chunks, temporal, wire, ServerEncoding};
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Param {
@@ -107,6 +107,19 @@ pub(crate) fn unencodable(character: char, encoding: ServerEncoding) -> Error {
         u32::from(character),
         encoding.name()
     ))
+}
+
+// DM counts a CLOB's characters per chunk, so a chunk has to end on a whole character.
+pub(crate) fn clob_chunks(
+    bytes: &[u8],
+    encoding: ServerEncoding,
+    max_bytes: usize,
+) -> Option<Vec<Vec<u8>>> {
+    let text = encoding
+        .encoding()
+        .decode_without_bom_handling_and_without_replacement(bytes)?;
+    let chunks = encode_to_server_chunks(encoding, &text, max_bytes).ok()?;
+    chunks.iter().flatten().eq(bytes).then_some(chunks)
 }
 
 pub(crate) fn bind(
@@ -278,6 +291,29 @@ mod tests {
             error.message,
             "the character '😀' (U+1F600) cannot be stored in this database's EUC-KR character set"
         );
+    }
+
+    #[test]
+    fn bytes_bound_to_a_clob_are_cut_on_whole_characters() {
+        let utf8 = "a中😀".repeat(5000).into_bytes();
+        let chunks = clob_chunks(&utf8, ServerEncoding::Utf8, 32000).unwrap();
+        assert!(chunks.len() > 1);
+        assert_eq!(chunks.concat(), utf8);
+        for chunk in &chunks {
+            assert!(chunk.len() <= 32000 && std::str::from_utf8(chunk).is_ok());
+        }
+        let gb = encode_to_server(ServerEncoding::Gb18030, &"中文".repeat(200)).unwrap();
+        let chunks = clob_chunks(&gb, ServerEncoding::Gb18030, 101).unwrap();
+        assert!(chunks.len() > 1);
+        assert_eq!(chunks.concat(), gb);
+        assert!(chunks
+            .iter()
+            .all(|chunk| chunk.len() <= 101 && chunk.len() % 2 == 0));
+        assert_eq!(
+            clob_chunks(&[b'a', 0xFF, b'b'], ServerEncoding::Utf8, 32000),
+            None
+        );
+        assert_eq!(clob_chunks(&[0xBE], ServerEncoding::EucKr, 32000), None);
     }
 
     #[test]
