@@ -172,6 +172,17 @@ pub fn parse_read(reply: &Reply, layout: LobLayout) -> Result<LobChunk> {
     let mut reader = Reader::new(&reply.body);
     let over = reader.u8()? == 1;
     let length = reader.u32()? as usize;
+    // Past the end the server can send only the flag and a zero length, with no cursor.
+    if length == 0 && reader.remaining() == 0 {
+        return Ok(LobChunk {
+            over: true,
+            data: Vec::new(),
+            char_count: None,
+            cursor_file: 0,
+            cursor_page: 0,
+            total: 0,
+        });
+    }
     let cursor_file = reader.i16()?;
     let cursor_page = reader.i32()?;
     let total = if layout.long_lob {
@@ -291,6 +302,25 @@ mod tests {
         assert_eq!(chunk.data, "中文".as_bytes());
         assert_eq!(chunk.char_count, Some(2));
         assert_eq!(chunk.cursor_page, 250);
+    }
+
+    #[test]
+    fn test_lob_read_response_eof() {
+        let chunk = parse_read(
+            &Reply {
+                header: Header([0; 64]),
+                body: vec![1, 0, 0, 0, 0],
+            },
+            LAYOUT,
+        )
+        .unwrap();
+        assert!(chunk.over);
+        assert!(chunk.data.is_empty());
+        let cut = Reply {
+            header: Header([0; 64]),
+            body: vec![0, 3, 0, 0, 0],
+        };
+        assert!(parse_read(&cut, LAYOUT).is_err());
     }
 
     #[test]

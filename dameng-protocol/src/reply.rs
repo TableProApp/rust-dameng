@@ -368,9 +368,18 @@ pub fn parse_rows(
     column_count: usize,
     layout: Layout,
 ) -> Result<Vec<Row>> {
+    let prefix = 2 + layout.rowid_len() + 2 * column_count;
+    // Each value takes at least its two-byte length, which bounds the rows the body can hold.
+    let smallest = prefix + 2 * column_count;
+    if count > reader.remaining() / smallest {
+        return Err(Error::Malformed(format!(
+            "{count} rows in {} bytes",
+            reader.remaining()
+        )));
+    }
     let mut rows = Vec::with_capacity(count);
     for _ in 0..count {
-        reader.skip(2 + layout.rowid_len() + 2 * column_count)?;
+        reader.skip(prefix)?;
         let mut row = Vec::with_capacity(column_count);
         for _ in 0..column_count {
             row.push(match reader.u16()? {
@@ -573,6 +582,18 @@ mod tests {
         assert_eq!(error_message(&body), b"The operation is canceled");
         assert!(error_message(&[]).is_empty());
         assert!(error_message(&[1, 0]).is_empty());
+    }
+
+    #[test]
+    fn a_row_count_the_body_cannot_hold_is_refused_before_allocating() {
+        let mut body = column(b"V", 7, 0, 0);
+        body.extend(row(&[Some(&[1, 0, 0, 0])]));
+        let parsed = parse_exec(&reply(160, 1, 1, 1, 0, body.clone()), LAYOUT, &[]).unwrap();
+        assert_eq!(parsed.rows.len(), 1);
+        assert!(parse_exec(&reply(160, 1, 1, 2, 0, body.clone()), LAYOUT, &[]).is_err());
+        assert!(parse_exec(&reply(160, 1, 1, i32::MAX, 0, body), LAYOUT, &[]).is_err());
+        let mut empty = Reader::new(&[]);
+        assert!(parse_rows(&mut empty, usize::MAX, 0, LAYOUT).is_err());
     }
 
     #[test]

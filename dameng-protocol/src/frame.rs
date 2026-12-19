@@ -5,6 +5,12 @@ use crate::error::{Error, Result};
 
 pub const HEADER_LEN: usize = 64;
 const CHECKSUM_AT: usize = 19;
+// A reply is buffered whole before it is parsed, so a larger body is refused from its header.
+const MAX_BODY_LEN: usize = 64 * 1024 * 1024;
+
+fn checksum(header: &[u8]) -> u8 {
+    header[..CHECKSUM_AT].iter().fold(0, |sum, b| sum ^ b)
+}
 
 /// A request: header fields set by offset, then the body.
 #[derive(Debug, Clone)]
@@ -71,7 +77,7 @@ impl Request {
         let mut header = self.header;
         let length = i32::try_from(self.body.len()).unwrap_or(i32::MAX);
         header[6..10].copy_from_slice(&length.to_le_bytes());
-        header[CHECKSUM_AT] = header[..CHECKSUM_AT].iter().fold(0, |sum, b| sum ^ b);
+        header[CHECKSUM_AT] = checksum(&header);
         let mut out = Vec::with_capacity(HEADER_LEN + self.body.len());
         out.extend_from_slice(&header);
         out.extend_from_slice(&self.body);
@@ -94,8 +100,14 @@ impl Header {
 
     pub fn body_len(&self) -> Result<usize> {
         let length = self.i32(6);
-        usize::try_from(length)
-            .map_err(|_| Error::Malformed(format!("negative body length {length}")))
+        let length = usize::try_from(length)
+            .map_err(|_| Error::Malformed(format!("negative body length {length}")))?;
+        if length > MAX_BODY_LEN {
+            return Err(Error::Malformed(format!(
+                "body length {length} exceeds {MAX_BODY_LEN} bytes"
+            )));
+        }
+        Ok(length)
     }
 
     /// Negative for an error, positive for a warning, zero for success.
@@ -142,6 +154,11 @@ impl Reply {
             return Ok(None);
         }
         let header = Header(buffer[..HEADER_LEN].try_into().unwrap_or([0; HEADER_LEN]));
+        if header.0[CHECKSUM_AT] != checksum(&header.0) {
+            return Err(Error::Malformed(
+                "the header checksum does not match".into(),
+            ));
+        }
         let total = HEADER_LEN + header.body_len()?;
         if buffer.len() < total {
             return Ok(None);
@@ -190,10 +207,33 @@ mod tests {
         assert_eq!(buffer.len(), 10);
     }
 
+    fn header_with_length(length: i32) -> Vec<u8> {
+        let mut buffer = vec![0u8; 64];
+        buffer[6..10].copy_from_slice(&length.to_le_bytes());
+        buffer[CHECKSUM_AT] = checksum(&buffer);
+        buffer
+    }
+
     #[test]
     fn a_negative_body_length_is_malformed() {
-        let mut buffer = vec![0u8; 64];
-        buffer[6..10].copy_from_slice(&(-5i32).to_le_bytes());
-        assert!(Reply::take(&mut buffer).is_err());
+        assert!(Reply::take(&mut header_with_length(-5)).is_err());
+    }
+
+    #[test]
+    fn an_oversized_body_is_refused_once_the_header_is_in() {
+        let mut at_limit = header_with_length(MAX_BODY_LEN as i32);
+        assert_eq!(Reply::take(&mut at_limit).unwrap(), None);
+        let mut over = header_with_length(MAX_BODY_LEN as i32 + 1);
+        assert!(Reply::take(&mut over).is_err());
+    }
+
+    #[test]
+    fn a_header_failing_its_checksum_is_refused() {
+        let mut frame = Request::new(0, 3).body(vec![1, 2, 3]).encode();
+        frame[10] ^= 0x80;
+        assert!(Reply::take(&mut frame).is_err());
+        let mut short = header_with_length(100);
+        short[CHECKSUM_AT] ^= 1;
+        assert!(Reply::take(&mut short).is_err());
     }
 }
