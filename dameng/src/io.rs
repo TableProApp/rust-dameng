@@ -5,7 +5,7 @@ use crate::error::Error;
 use crate::transport::Transport;
 use dameng_protocol::{cmd, Reply, Request};
 use std::io::{ErrorKind, Read, Write};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 const READ_CHUNK: usize = 256 * 1024;
 
@@ -63,12 +63,18 @@ impl Io {
         if self.lost {
             return Err(Error::lost("The connection is closed."));
         }
+        let started = Instant::now();
+        let mut read_once = false;
         loop {
             match Reply::take(&mut self.buffer) {
                 Ok(Some(reply)) if reply.header.command() == cmd::SERVER_NOTICE => continue,
                 Ok(Some(reply)) => return Ok(Some(reply)),
                 Ok(None) => {}
                 Err(error) => return Err(self.fail(error.to_string())),
+            }
+            // A peer that trickles bytes must not keep the caller from its cancel and deadlines.
+            if read_once && started.elapsed() >= tick {
+                return Ok(None);
             }
             if self.tick != Some(tick) {
                 if let Err(error) = self.transport.set_read_timeout(Some(tick)) {
@@ -79,6 +85,7 @@ impl Io {
             let start = self.buffer.len();
             self.buffer.resize(start + READ_CHUNK, 0);
             let read = self.transport.read(&mut self.buffer[start..]);
+            read_once = true;
             match read {
                 Ok(0) => {
                     self.buffer.truncate(start);
@@ -162,12 +169,61 @@ mod tests {
             None,
             Some([&frame[30..], &notice[..]].concat()),
         ]);
-        let tick = Duration::from_millis(1);
+        let tick = Duration::from_secs(1);
         assert_eq!(io.poll(tick).unwrap(), None);
         let reply = io.poll(tick).unwrap().unwrap();
         assert_eq!(reply.body, vec![7; 10]);
         assert!(io.poll(tick).is_err());
         assert!(io.is_lost());
+    }
+
+    struct Trickle(VecDeque<u8>);
+
+    impl Read for Trickle {
+        fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+            std::thread::sleep(Duration::from_millis(1));
+            match self.0.pop_front() {
+                Some(byte) => {
+                    out[0] = byte;
+                    Ok(1)
+                }
+                None => Err(io::Error::from(ErrorKind::WouldBlock)),
+            }
+        }
+    }
+
+    impl Write for Trickle {
+        fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+            Ok(data.len())
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl Transport for Trickle {
+        fn set_read_timeout(&self, _: Option<Duration>) -> io::Result<()> {
+            Ok(())
+        }
+        fn shutdown(&self) {}
+    }
+
+    #[test]
+    fn a_trickling_frame_still_yields_each_tick() {
+        let frame = Request::new(0, 1).body(vec![7; 10]).encode();
+        let mut io = Io::new(Box::new(Trickle(frame.iter().copied().collect())));
+        let tick = Duration::from_millis(5);
+        assert_eq!(io.poll(tick).unwrap(), None);
+        assert!(!io.buffer.is_empty() && io.buffer.len() < frame.len());
+        let mut polls = 1;
+        let reply = loop {
+            polls += 1;
+            if let Some(reply) = io.poll(tick).unwrap() {
+                break reply;
+            }
+        };
+        assert_eq!(reply.body, vec![7; 10]);
+        assert!(polls > 2);
     }
 
     #[test]
