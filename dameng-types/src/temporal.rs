@@ -149,12 +149,19 @@ fn with_fraction<const N: usize>(head: &[u8], at: usize, fraction: u32) -> [u8; 
 /// TIME and DATETIME hold microseconds; a finer fraction is rounded half up, as DM's JDBC driver
 /// does, short of rolling the value into the next day.
 fn round_to_micros(time: NaiveTime) -> NaiveTime {
-    let nanos = time.nanosecond() % 1_000_000_000;
-    let rounded = time + Duration::nanoseconds(i64::from((nanos + 500) / 1000 * 1000 - nanos));
-    if rounded < time {
-        NaiveTime::from_hms_micro_opt(23, 59, 59, 999_999).unwrap_or(time)
-    } else {
-        rounded
+    let nanos = time.nanosecond();
+    let leap = nanos - nanos % 1_000_000_000;
+    let micros = (nanos % 1_000_000_000 + 500) / 1000;
+    if micros < 1_000_000 {
+        return time.with_nanosecond(leap + micros * 1000).unwrap_or(time);
+    }
+    match time
+        .with_nanosecond(0)
+        .unwrap_or(time)
+        .overflowing_add_signed(Duration::seconds(1))
+    {
+        (next, 0) => next,
+        _ => NaiveTime::from_hms_micro_opt(23, 59, 59, 999_999).unwrap_or(time),
     }
 }
 
@@ -351,6 +358,40 @@ mod tests {
             Temporal::decode(&encode_time(late)),
             Some(Temporal::Time(
                 NaiveTime::from_hms_micro_opt(23, 59, 59, 999_999).unwrap()
+            ))
+        );
+    }
+
+    #[test]
+    fn fractions_round_on_both_sides_of_half_a_microsecond() {
+        let micro = |h, m, s, us| NaiveTime::from_hms_micro_opt(h, m, s, us).unwrap();
+        let nano = |h, m, s, ns| NaiveTime::from_hms_nano_opt(h, m, s, ns).unwrap();
+        for (value, rounded) in [
+            (nano(12, 34, 56, 123_456_123), micro(12, 34, 56, 123_456)),
+            (nano(12, 34, 56, 123_456_499), micro(12, 34, 56, 123_456)),
+            (nano(12, 34, 56, 123_456_500), micro(12, 34, 56, 123_457)),
+            (nano(12, 34, 56, 999_999_499), micro(12, 34, 56, 999_999)),
+            (nano(12, 34, 56, 999_999_500), micro(12, 34, 57, 0)),
+            (nano(23, 59, 59, 999_999_499), micro(23, 59, 59, 999_999)),
+            (nano(23, 59, 59, 999_999_500), micro(23, 59, 59, 999_999)),
+        ] {
+            assert_eq!(round_to_micros(value), rounded, "{value}");
+            assert_eq!(
+                Temporal::decode(&encode_time(value)),
+                Some(Temporal::Time(rounded)),
+                "{value}"
+            );
+        }
+        let date = NaiveDate::from_ymd_opt(2024, 2, 29).unwrap();
+        assert_eq!(
+            Temporal::decode(&encode_datetime(date.and_time(nano(
+                23,
+                59,
+                59,
+                999_999_500
+            )))),
+            Some(Temporal::Timestamp(
+                date.and_time(micro(23, 59, 59, 999_999))
             ))
         );
     }
