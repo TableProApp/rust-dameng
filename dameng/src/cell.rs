@@ -35,6 +35,16 @@ pub enum Cell {
     Bytes(Vec<u8>),
 }
 
+impl Cell {
+    pub(crate) fn byte_count(&self) -> usize {
+        match self {
+            Cell::Null => 0,
+            Cell::Text(text) => text.len(),
+            Cell::Bytes(bytes) => bytes.len(),
+        }
+    }
+}
+
 pub(crate) fn is_lob(wire_type: i32) -> bool {
     matches!(wire_type, wire::BLOB | wire::CLOB)
 }

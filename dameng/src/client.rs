@@ -37,7 +37,7 @@ const CLOSE_LIMIT: Duration = Duration::from_secs(2);
 const LOB_LIMIT: usize = 64 * 1024 * 1024;
 const ZONE_MINUTES: std::ops::RangeInclusive<i16> = -779..=840;
 
-type RowSink<'a> = dyn FnMut(&[Column], Vec<Vec<Cell>>) -> bool + 'a;
+type RowSink<'a> = dyn FnMut(&[Column], Vec<Cell>) -> bool + 'a;
 pub type BatchSink<'a> = dyn FnMut(&[Column], &[Vec<Cell>]) -> bool + 'a;
 
 /// Stops the statement in flight. Safe from any thread; it only sets a flag.
@@ -431,20 +431,28 @@ impl Client {
     }
 
     /// Runs one statement. `row_cap` above zero stops the server after that many rows and marks
-    /// the outcome truncated when more existed.
+    /// the outcome truncated when more existed. `byte_limit` stops the read at the row that takes
+    /// the decoded values past that many bytes: the row is kept, the outcome is marked truncated,
+    /// and no LOB of the next row is requested.
     pub fn execute(
         &mut self,
         sql: &str,
         params: &[Param],
         row_cap: usize,
+        byte_limit: Option<usize>,
         timeout_seconds: u32,
     ) -> Result<Outcome, Error> {
         let started = Instant::now();
         let mut rows = Vec::new();
-        let mut outcome = self.run(sql, params, row_cap, timeout_seconds, &mut |_, chunk| {
-            rows.extend(chunk);
-            true
+        let mut bytes = 0usize;
+        let mut past_limit = false;
+        let mut outcome = self.run(sql, params, row_cap, timeout_seconds, &mut |_, row| {
+            bytes = bytes.saturating_add(byte_count(&row));
+            rows.push(row);
+            past_limit = byte_limit.is_some_and(|limit| bytes > limit);
+            !past_limit
         })?;
+        outcome.truncated |= past_limit;
         if outcome.has_result_set {
             outcome.rows_affected = rows.len() as u64;
         }
@@ -453,38 +461,40 @@ impl Client {
         Ok(outcome)
     }
 
-    /// Runs one statement and hands its rows over `batch_rows` at a time. `on_batch` returns
-    /// false to stop; the cursor is then closed and the session stays usable. A result set with
-    /// no rows still gets one call, with its columns.
+    /// Runs one statement and hands its rows over `batch_rows` at a time, or fewer when the batch
+    /// reaches `batch_bytes` in memory first; a row is never split. `on_batch` returns false to
+    /// stop; the cursor is then closed and the session stays usable. A result set with no rows
+    /// still gets one call, with its columns.
     pub fn stream(
         &mut self,
         sql: &str,
         params: &[Param],
         batch_rows: usize,
+        batch_bytes: usize,
         timeout_seconds: u32,
         on_batch: &mut BatchSink<'_>,
     ) -> Result<Outcome, Error> {
         let started = Instant::now();
-        let batch_rows = batch_rows.max(1);
         let mut pending: Vec<Vec<Cell>> = Vec::new();
+        let mut pending_bytes = 0usize;
         let mut delivered = 0u64;
         let mut calls = 0usize;
         let mut stopped = false;
-        let mut outcome = self.run(sql, params, 0, timeout_seconds, &mut |columns, chunk| {
-            pending.extend(chunk);
-            let mut start = 0;
-            let mut keep_going = true;
-            while keep_going && pending.len() - start >= batch_rows {
-                let batch = &pending[start..start + batch_rows];
-                delivered += batch.len() as u64;
-                calls += 1;
-                start += batch_rows;
-                keep_going = on_batch(columns, batch);
+        let mut outcome = self.run(sql, params, 0, timeout_seconds, &mut |columns, row| {
+            // The cells themselves count too: a batch of wide rows full of NULLs takes memory.
+            pending_bytes = pending_bytes
+                .saturating_add(byte_count(&row))
+                .saturating_add(size_of_val(row.as_slice()));
+            pending.push(row);
+            if pending.len() < batch_rows && pending_bytes < batch_bytes {
+                return true;
             }
-            // One shift per page, not per batch, so a small batch size stays linear in the page.
-            pending.drain(..start);
-            stopped = !keep_going;
-            keep_going
+            delivered += pending.len() as u64;
+            calls += 1;
+            stopped = !on_batch(columns, &pending);
+            pending.clear();
+            pending_bytes = 0;
+            !stopped
         })?;
         if outcome.has_result_set && !stopped && (!pending.is_empty() || calls == 0) {
             delivered += pending.len() as u64;
@@ -949,9 +959,9 @@ impl Client {
         self.check(reply).map(|_| ())
     }
 
-    /// Hands the first reply's rows and every FETCHed batch to `sink` until the cursor ends, the
-    /// row limit is reached or `sink` declines more. `finished` tells the caller whether the
-    /// server's cursor is still open; the result, whether rows past `row_cap` were dropped.
+    /// Hands the first reply's rows and every FETCHed one to `sink` until the cursor ends, the row
+    /// limit is reached or `sink` declines more. `finished` tells the caller whether the server's
+    /// cursor is still open; the result, whether rows past `row_cap` were dropped.
     fn drain(
         &mut self,
         first: ExecReply,
@@ -972,8 +982,7 @@ impl Client {
         let mut held = first.rows.len() as i64;
         let descs = first.columns;
         let (rows, mut truncated) = cap_rows(first.rows, held, row_cap);
-        let rows = self.decode_rows(&descs, rows, timeout)?;
-        if !sink(columns, rows) {
+        if !self.hand_over(&descs, rows, columns, timeout, sink)? {
             return Ok(truncated);
         }
         loop {
@@ -1004,23 +1013,24 @@ impl Client {
             *finished = total.is_some_and(|total| held >= total);
             let (rows, cut) = cap_rows(batch.rows, held, row_cap);
             truncated = cut;
-            let rows = self.decode_rows(&descs, rows, timeout)?;
-            if !sink(columns, rows) {
+            if !self.hand_over(&descs, rows, columns, timeout, sink)? {
                 return Ok(truncated);
             }
         }
     }
 
-    fn decode_rows(
+    // A row at a time, so a `sink` that declines leaves the LOBs of the next row unread.
+    fn hand_over(
         &mut self,
         descs: &[ColumnDesc],
         rows: Vec<reply::Row>,
+        columns: &[Column],
         timeout: Option<Duration>,
-    ) -> Result<Vec<Vec<Cell>>, Error> {
+        sink: &mut RowSink<'_>,
+    ) -> Result<bool, Error> {
         let encoding = self.session.encoding;
         let shift =
             i32::from(self.session.session_time_zone) - i32::from(self.session.db_time_zone);
-        let mut out = Vec::with_capacity(rows.len());
         for row in rows {
             let mut cells = Vec::with_capacity(descs.len());
             for (desc, raw) in descs.iter().zip(row) {
@@ -1032,9 +1042,11 @@ impl Client {
                     Some(raw) => cell::decode(desc, raw, encoding, shift),
                 });
             }
-            out.push(cells);
+            if !sink(columns, cells) {
+                return Ok(false);
+            }
         }
-        Ok(out)
+        Ok(true)
     }
 
     fn read_lob(
@@ -1116,6 +1128,10 @@ fn cap_rows(mut rows: Vec<reply::Row>, held: i64, row_cap: usize) -> (Vec<reply:
             .saturating_sub(usize::try_from(over).unwrap_or(usize::MAX)),
     );
     (rows, true)
+}
+
+fn byte_count(row: &[Cell]) -> usize {
+    row.iter().map(Cell::byte_count).sum()
 }
 
 fn check_lob_size(bytes: usize) -> Result<(), Error> {
@@ -1337,6 +1353,14 @@ mod tests {
             .encode()
     }
 
+    fn lob_reply(over: bool, data: &[u8]) -> Vec<u8> {
+        let mut chunk = vec![u8::from(over)];
+        chunk.extend((data.len() as u32).to_le_bytes());
+        chunk.extend([0; 2 + 4 + 4]);
+        chunk.extend(data);
+        Request::new(cmd::GET_LOB_DATA, 1).body(chunk).encode()
+    }
+
     fn prepare_reply(param_type: i32) -> Vec<u8> {
         let mut body = Vec::new();
         body.extend(param_type.to_le_bytes());
@@ -1360,7 +1384,13 @@ mod tests {
     fn a_cancel_during_prepare_stops_the_statement_before_it_runs() {
         let (mut client, log) = scripted(vec![prepare_reply(wire::VARCHAR)], Some(cmd::PREPARE));
         let error = client
-            .execute("INSERT INTO T VALUES (?)", &[Param::Text("x".into())], 0, 0)
+            .execute(
+                "INSERT INTO T VALUES (?)",
+                &[Param::Text("x".into())],
+                0,
+                None,
+                0,
+            )
             .unwrap_err();
         assert!(error.cancelled && !error.connection_lost);
         assert_eq!(sent(&log), vec![cmd::PREPARE]);
@@ -1380,6 +1410,7 @@ mod tests {
                 "INSERT INTO T VALUES (?)",
                 &[Param::Bytes(vec![1; 20000])],
                 0,
+                None,
                 0,
             )
             .unwrap_err();
@@ -1398,6 +1429,7 @@ mod tests {
                 "INSERT INTO T VALUES (?)",
                 &[Param::Bytes(vec![0xFF; 20000])],
                 0,
+                None,
                 0,
             )
             .unwrap_err();
@@ -1413,7 +1445,7 @@ mod tests {
             ok_reply(cmd::STMT_CLOSE),
         ];
         let (mut client, log) = scripted(replies, None);
-        let outcome = client.execute("SELECT V FROM T", &[], 1, 0).unwrap();
+        let outcome = client.execute("SELECT V FROM T", &[], 1, None, 0).unwrap();
         assert_eq!(outcome.rows, vec![vec![Cell::Bytes(b"ab".to_vec())]]);
         assert!(outcome.truncated);
         assert_eq!(outcome.rows_affected, 1);
@@ -1429,7 +1461,7 @@ mod tests {
             ok_reply(cmd::STMT_CLOSE),
         ];
         let (mut client, log) = scripted(replies, None);
-        let outcome = client.execute("SELECT V FROM T", &[], 2, 0).unwrap();
+        let outcome = client.execute("SELECT V FROM T", &[], 2, None, 0).unwrap();
         assert_eq!(outcome.rows.len(), 2);
         assert!(outcome.truncated);
         assert_eq!(
@@ -1445,24 +1477,151 @@ mod tests {
                 .encode(),
         ];
         let (mut client, _) = scripted(replies, None);
-        let outcome = client.execute("SELECT V FROM T", &[], 2, 0).unwrap();
+        let outcome = client.execute("SELECT V FROM T", &[], 2, None, 0).unwrap();
         assert_eq!(outcome.rows.len(), 2);
         assert!(!outcome.truncated);
     }
 
     #[test]
+    fn the_lob_of_the_row_past_the_byte_limit_is_not_read() {
+        let rows = [
+            lob_head(1, 2, b"ab"),
+            lob_head(2, 3, b""),
+            lob_head(2, 10, b""),
+        ];
+        let replies = vec![
+            query_reply(wire::BLOB, UNFINISHED, &rows),
+            lob_reply(true, b"cde"),
+            ok_reply(cmd::STMT_CLOSE),
+            query_reply(wire::INT, 1, &[7i32.to_le_bytes().to_vec()]),
+        ];
+        let (mut client, log) = scripted(replies, None);
+        let outcome = client
+            .execute("SELECT V FROM T", &[], 0, Some(4), 0)
+            .unwrap();
+        assert_eq!(
+            outcome.rows,
+            vec![
+                vec![Cell::Bytes(b"ab".to_vec())],
+                vec![Cell::Bytes(b"cde".to_vec())]
+            ]
+        );
+        assert!(outcome.truncated);
+        assert_eq!(outcome.rows_affected, 2);
+        let next = client.execute("SELECT 7", &[], 0, Some(4), 0).unwrap();
+        assert_eq!(next.rows, vec![vec![Cell::Text("7".into())]]);
+        assert!(!next.truncated);
+        assert_eq!(
+            sent(&log),
+            vec![
+                cmd::EXEC_DIRECT,
+                cmd::GET_LOB_DATA,
+                cmd::STMT_CLOSE,
+                cmd::EXEC_DIRECT
+            ]
+        );
+    }
+
+    #[test]
+    fn only_a_row_past_the_byte_limit_stops_the_read() {
+        let int = |value: i32| value.to_le_bytes().to_vec();
+        let read = |limit: Option<usize>| {
+            let replies = vec![
+                query_reply(wire::INT, UNFINISHED, &[int(10)]),
+                fetch_reply(&[int(20), int(30)]),
+                ok_reply(cmd::STMT_CLOSE),
+            ];
+            let (mut client, log) = scripted(replies, None);
+            let outcome = client.execute("SELECT V FROM T", &[], 0, limit, 0);
+            (
+                outcome.map(|outcome| (outcome.rows.len(), outcome.truncated)),
+                sent(&log),
+            )
+        };
+        assert_eq!(
+            read(Some(0)),
+            (Ok((1, true)), vec![cmd::EXEC_DIRECT, cmd::STMT_CLOSE])
+        );
+        assert_eq!(
+            read(Some(2)),
+            (
+                Ok((2, true)),
+                vec![cmd::EXEC_DIRECT, cmd::FETCH, cmd::STMT_CLOSE]
+            )
+        );
+
+        let replies = vec![query_reply(wire::INT, 2, &[int(10), int(20)])];
+        let (mut client, _) = scripted(replies, None);
+        let outcome = client
+            .execute("SELECT V FROM T", &[], 0, Some(4), 0)
+            .unwrap();
+        assert_eq!((outcome.rows.len(), outcome.truncated), (2, false));
+    }
+
+    #[test]
+    fn a_stream_hands_a_batch_over_before_it_reads_the_next_rows_lob() {
+        let value = [7u8; 1000];
+        let rows = vec![lob_head(2, 1000, b""); 5];
+        let read = [cmd::GET_LOB_DATA; 2];
+        let mut replies = vec![query_reply(wire::BLOB, UNFINISHED, &rows)];
+        replies.extend(vec![lob_reply(true, &value); 4]);
+        replies.push(ok_reply(cmd::STMT_CLOSE));
+        let (mut client, log) = scripted(replies, None);
+        let mut batches = Vec::new();
+        let outcome = client
+            .stream("SELECT V FROM T", &[], 100, 2000, 0, &mut |_, batch| {
+                batches.push((batch.len(), sent(&log).len()));
+                batches.len() < 2
+            })
+            .unwrap();
+        assert_eq!(batches, vec![(2, 3), (2, 5)]);
+        assert_eq!(outcome.rows_affected, 4);
+        assert_eq!(
+            sent(&log),
+            [
+                &[cmd::EXEC_DIRECT],
+                &read[..],
+                &read[..],
+                &[cmd::STMT_CLOSE]
+            ]
+            .concat()
+        );
+    }
+
+    #[test]
+    fn a_stream_keeps_its_row_count_and_its_last_short_batch() {
+        let int = |value: i32| value.to_le_bytes().to_vec();
+        let replies = vec![
+            query_reply(wire::INT, UNFINISHED, &[int(1), int(2), int(3)]),
+            fetch_reply(&[int(4), int(5)]),
+            Request::new(cmd::FETCH, 1)
+                .i32(10, error::PAST_LAST_ROW)
+                .encode(),
+        ];
+        let (mut client, _) = scripted(replies, None);
+        let mut batches = Vec::new();
+        let outcome = client
+            .stream("SELECT V FROM T", &[], 2, 1 << 20, 0, &mut |_, batch| {
+                batches.push(batch.len());
+                true
+            })
+            .unwrap();
+        assert_eq!(batches, vec![2, 2, 1]);
+        assert_eq!(outcome.rows_affected, 5);
+        assert!(!outcome.truncated);
+    }
+
+    #[test]
     fn a_cancel_between_lob_chunks_stops_the_read_and_closes_the_cursor() {
-        let mut chunk = vec![0u8];
-        chunk.extend(3u32.to_le_bytes());
-        chunk.extend([0; 2 + 4 + 4]);
-        chunk.extend(b"abc");
         let replies = vec![
             query_reply(wire::BLOB, UNFINISHED, &[lob_head(2, 10, b"")]),
-            Request::new(cmd::GET_LOB_DATA, 1).body(chunk).encode(),
+            lob_reply(false, b"abc"),
             ok_reply(cmd::STMT_CLOSE),
         ];
         let (mut client, log) = scripted(replies, Some(cmd::GET_LOB_DATA));
-        let error = client.execute("SELECT V FROM T", &[], 0, 0).unwrap_err();
+        let error = client
+            .execute("SELECT V FROM T", &[], 0, None, 0)
+            .unwrap_err();
         assert!(error.cancelled && !error.connection_lost);
         assert!(client.is_open());
         assert_eq!(
@@ -1475,7 +1634,9 @@ mod tests {
     fn a_lob_past_the_limit_is_refused_before_it_is_read() {
         let replies = vec![query_reply(wire::BLOB, 1, &[lob_head(2, u32::MAX, b"")])];
         let (mut client, log) = scripted(replies, None);
-        let error = client.execute("SELECT V FROM T", &[], 0, 0).unwrap_err();
+        let error = client
+            .execute("SELECT V FROM T", &[], 0, None, 0)
+            .unwrap_err();
         assert!(!error.connection_lost && client.is_open());
         assert_eq!(sent(&log), vec![cmd::EXEC_DIRECT]);
         assert!(check_lob_size(LOB_LIMIT).is_ok());
@@ -1490,7 +1651,9 @@ mod tests {
             &[1i32.to_le_bytes().to_vec()],
         )];
         let (mut client, log) = scripted(replies, Some(cmd::EXEC_DIRECT));
-        let error = client.execute("SELECT V FROM T", &[], 0, 0).unwrap_err();
+        let error = client
+            .execute("SELECT V FROM T", &[], 0, None, 0)
+            .unwrap_err();
         assert!(error.cancelled && error.connection_lost);
         assert!(!client.is_open());
         assert_eq!(sent(&log), vec![cmd::EXEC_DIRECT, cmd::STMT_CLOSE]);

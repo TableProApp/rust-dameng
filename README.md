@@ -25,7 +25,7 @@ let mut client = Client::connect(ConnectOptions {
     tls: None,
     app_name: "example".into(),
 })?;
-let outcome = client.execute("SELECT ? FROM DUAL", &[Param::Text("x".into())], 0, 0)?;
+let outcome = client.execute("SELECT ? FROM DUAL", &[Param::Text("x".into())], 0, None, 0)?;
 client.close();
 ```
 
